@@ -38,16 +38,25 @@
 
 **Costo a tener en cuenta:** cada llamada a `agy` consume ~25K tokens de overhead fijo (prompt del agente), así que conviene agrupar tareas pequeñas en una sola.
 
-## Calibración de modelos
+## Calibración de modelos y limitaciones conocidas
 
-Medición empírica sobre la misma tarea de solo lectura (`"lista los archivos .mjs de mcp-server y cuántas líneas tiene router.mjs"`, valor real: 5 archivos `.mjs` y `197` líneas en `router.mjs`) ejecutada con `agy -p ... --mode plan --sandbox --output-format json` y `allow: ls, wc, grep, head, tail`:
+Todas las pruebas usan la misma tarea de solo lectura (`"lista los archivos .mjs de mcp-server y cuántas líneas tiene router.mjs"`; valor real: 5 archivos y `197` líneas). Cada fila es **una sola medición** (n=1): son indicios, no estadísticas. "Base" = prompt con solo el formato de respuesta; "+reglas" = además las reglas de ejecución de `wrapPrompt` (responder directo, sin planes, solo los comandos permitidos).
 
-| Modelo | Tokens totales | Segundos (`agy`) | % Cuota (semanal / 5h) | Correcto | Observación medida |
-| :--- | ---: | ---: | ---: | :---: | :--- |
-| `gemini-4-neon-high` | 25,939 | 27.73 s | ~1% (19%→18%) / 2% (91%→89%) | No | Cortó en 1 turno por `denied_actions: Bash` al intentar comando compuesto. |
-| `gemini-4-carbon-medium` | 35,251 (+73,081 caché) | 60.07 s | ~1% (18%→17%) / 4% (89%→85%) | No | Interpretó `--mode plan` literalmente: creó `implementation_plan.md` y pidió aprobación sin responder en `stdout`. |
+| Modelo | Prompt | Resultado | Tokens totales | Segundos | Cuota (semanal / 5h) |
+| :--- | :--- | :--- | ---: | ---: | :--- |
+| `gemini-4-hydrogen-low` | base | Correcto | 28,880 (+23,875 caché) | n/d | ≈0.5% / ≈0.5% por llamada (media de 4 llamadas: 22%→20% y 99%→97%) |
+| `gemini-4-neon-high` | base, `plan` | **Falló**: respuesta vacía | 25,939 | 27.7 | ~1% (19%→18%) / 2% (91%→89%) |
+| `gemini-4-neon-high` | +reglas, `plan` | Correcto | 34,784 (+71,948 caché) | 46.0 | sin cambio visible (17%→17% / 82%→82%; resolución de 1%) |
+| `gemini-4-carbon-medium` | base, `plan` | **Falló**: escribió `implementation_plan.md` y pidió aprobación | 35,251 (+73,081 caché) | 60.1 | ~1% (18%→17%) / 4% (89%→85%) |
 
-*Referencia previa del smoke test:* `gemini-4-hydrogen-low` (~28K tokens, ~0.5% cuota semanal). Como `carbon-medium` consumió más tokens/tiempo y no respondió directo en `--mode plan`, se mantienen intactas las rutas `DEFAULT_ROUTES` en `mcp-server/router.mjs`.
+**Causa del fallo de `neon-high` (medida con `--output-format stream-json`):** ejecutó `find mcp-server -name "*.mjs" | sort && wc -l mcp-server/router.mjs`. La verificación de permisos evalúa cada comando de la línea y `find` y `sort` no estaban en la lista de permitidos. Se reprodujo en modos `plan` y `accept-edits`: no era un problema de modo ni de calidad del modelo. Con las reglas de ejecución en el prompt, el mismo modelo usó solo `ls` y `wc` y respondió bien.
+
+**Limitaciones conocidas**
+- Solo `hydrogen-low` (ruta `bulk`) y `neon-high` (ruta `hard`) tienen una ejecución correcta registrada. `carbon-*` y los modelos Claude/GPT de Antigravity **no están validados**; `carbon-medium` no se volvió a probar con las reglas de ejecución.
+- `agy` en modo headless no puede pedir permisos: lo que no esté en la lista se deniega y el agente queda sin respuesta. `dispatch` lo reporta como `EMPTY_RESPONSE`, con los comandos denegados (`denied_commands`) y los nombres sugeridos para `allow_commands` (`suggested_allow`).
+- `find` está fuera de la lista por defecto a propósito (`-exec` y `-delete` permitirían modificar archivos aunque el modo sea `plan`). Se puede habilitar por llamada con `allow_commands: ["find"]` si la tarea lo justifica.
+- Cada llamada a `agy` consume ~25–35K tokens de entrada (parte por caché en llamadas consecutivas): agrupa tareas pequeñas.
+- La herramienta `antigravity_run_command` tiene un tope de 60 s por llamada; `antigravity_dispatch` usa su propio tiempo límite (240 s por defecto, hasta 900 s).
 
 ## Blindaje de Seguridad (Némesis v2.0)
 

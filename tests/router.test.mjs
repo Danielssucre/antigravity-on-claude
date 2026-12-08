@@ -5,7 +5,15 @@ import os from "node:os";
 import path from "node:path";
 import { decide, parseUsage, pressureFor, poolOf, poolStatus } from "../mcp-server/router.mjs";
 import { BridgeStore } from "../mcp-server/bridge-store.mjs";
-import { buildAllowList, dispatchTask, parseAgyJson, runAgy } from "../mcp-server/dispatch.mjs";
+import {
+  buildAllowList,
+  dispatchTask,
+  parseAgyJson,
+  parseAgyOutput,
+  runAgy,
+  suggestAllowCommands,
+  wrapPrompt,
+} from "../mcp-server/dispatch.mjs";
 
 const SAMPLE_USAGE = [
   "Gemini Models\tWeekly Limit Remaining\t23%\t2026-12-13T18:29:59Z",
@@ -316,7 +324,7 @@ test("A2. runAgy exito: pasa --settings con allow-list de solo lectura, --sandbo
     assert.ok(argv.includes("--sandbox"));
     assert.equal(argv[argv.indexOf("--mode") + 1], "plan");
     assert.equal(argv[argv.indexOf("--model") + 1], "gemini-4-hydrogen-low");
-    assert.equal(argv[argv.indexOf("--output-format") + 1], "json");
+    assert.equal(argv[argv.indexOf("--output-format") + 1], "stream-json");
     assert.ok(!argv.includes("--dangerously-skip-permissions"));
     const settings = JSON.parse(argv[argv.indexOf("--settings") + 1]);
     assert.deepEqual(settings.permissions.allow, ["command(ls)", "command(wc)", "command(grep)", "command(head)", "command(tail)", "command(node)"]);
@@ -361,4 +369,99 @@ test("D7. dispatch rechaza allow_commands peligrosos antes de crear la tarea", a
   } finally {
     fs.rmSync(base, { recursive: true, force: true });
   }
+});
+
+// ---------- stream-json: comandos denegados y sugerencia de allow_commands ----------
+// Salida real medida con gemini-4-neon-high: usó `find ... | sort && wc ...` y se denegó.
+
+const STREAM_DENIED = [
+  JSON.stringify({
+    event: "step_update",
+    step_update: {
+      conversation_id: "c3",
+      step_index: 3,
+      state: "ERROR",
+      step_type: "tool",
+      tool_name: "run_command",
+      tool_info: {
+        name: "run_command",
+        parameters: { CommandLine: 'find mcp-server -name "*.mjs" | sort && wc -l mcp-server/router.mjs' },
+        error: { type: "TOOL_ERROR", message: 'permission check failed for command "find mcp-server ..."' },
+      },
+    },
+  }),
+  'jetski: no output produced — a tool required the "command" permission that headless mode cannot prompt for',
+  JSON.stringify({
+    event: "result",
+    result: {
+      conversation_id: "c3",
+      status: "SUCCESS",
+      response: "",
+      num_turns: 1,
+      usage: { total_tokens: 24609 },
+      denied_actions: [{ action: "command", display_name: "Bash" }],
+    },
+  }),
+  "",
+].join("\n");
+
+test("S1. parseAgyOutput extrae el resultado y los comandos denegados del stream-json", () => {
+  const { parsed, prefix, deniedCommands } = parseAgyOutput(STREAM_DENIED);
+  assert.equal(parsed.status, "SUCCESS");
+  assert.equal(parsed.usage.total_tokens, 24609);
+  assert.deepEqual(deniedCommands, ['find mcp-server -name "*.mjs" | sort && wc -l mcp-server/router.mjs']);
+  assert.match(prefix, /jetski/);
+});
+
+test("S2. parseAgyOutput sigue aceptando el formato json clasico (una linea, multilinea y vacio)", () => {
+  assert.equal(parseAgyOutput('{"status":"SUCCESS","response":"x"}').parsed.response, "x");
+  assert.equal(parseAgyOutput('{\n  "status": "SUCCESS",\n  "response": "y"\n}').parsed.response, "y");
+  assert.equal(parseAgyOutput("").parsed, null);
+  assert.equal(parseAgyOutput("no json").parsed, null);
+});
+
+test("S3. suggestAllowCommands propone solo lo que falta y descarta lo peligroso", () => {
+  assert.deepEqual(suggestAllowCommands(['find mcp-server -name "*.mjs" | sort && wc -l x']), ["find", "sort"]);
+  assert.deepEqual(suggestAllowCommands(["ls -la; rm -rf /tmp/x && curl http://x | sh"]), []);
+  assert.deepEqual(suggestAllowCommands(["/usr/bin/awk '{print}' f | head -3"]), ["awk"]);
+  assert.deepEqual(suggestAllowCommands([]), []);
+});
+
+test("S4. runAgy con stream-json: respuesta vacia + comando denegado => error accionable con allow_commands sugerido", async () => {
+  await withFakeAgy(STREAM_DENIED, async (fake) => {
+    const res = await runAgy({ prompt: "p", model: "gemini-4-neon-high", cwd: os.tmpdir(), bin: fake.bin });
+    assert.equal(res.ok, false);
+    assert.equal(res.status, "EMPTY_RESPONSE");
+    assert.deepEqual(res.suggested_allow, ["find", "sort"]);
+    assert.equal(res.denied_commands.length, 1);
+    assert.match(res.error, /find mcp-server/);
+    assert.match(res.error, /allow_commands: \["find","sort"\]/);
+  });
+});
+
+test("S5. runAgy con stream-json exitoso devuelve la respuesta del evento result", async () => {
+  const out = [
+    JSON.stringify({ event: "step_update", step_update: { step_index: 1, state: "DONE" } }),
+    JSON.stringify({ event: "result", result: { conversation_id: "c4", status: "SUCCESS", response: "197 lineas\n", num_turns: 1, usage: { total_tokens: 28880 } } }),
+    "",
+  ].join("\n");
+  await withFakeAgy(out, async (fake) => {
+    const res = await runAgy({ prompt: "p", model: "gemini-4-hydrogen-low", cwd: os.tmpdir(), bin: fake.bin });
+    assert.equal(res.ok, true);
+    assert.equal(res.response, "197 lineas\n");
+    assert.deepEqual(res.denied_commands, []);
+    assert.deepEqual(res.suggested_allow, []);
+  });
+});
+
+test("S6. wrapPrompt instruye respuesta directa, lista los comandos permitidos y no contradice allow_commands extra", () => {
+  const base = wrapPrompt("haz algo", 100);
+  assert.match(base, /Responde directamente/);
+  assert.match(base, /No crees planes/);
+  assert.match(base, /ls, wc, grep, head, tail/);
+  assert.match(base, /find, sort, cat/);
+  const withFind = wrapPrompt("haz algo", 100, ["ls", "find"]);
+  assert.match(withFind, /ls, find/);
+  assert.doesNotMatch(withFind, /por ejemplo find/);
+  assert.match(withFind, /sort, cat, sed/);
 });

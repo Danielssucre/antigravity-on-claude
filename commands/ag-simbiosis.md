@@ -21,6 +21,7 @@ Pass file **paths**, not file contents. Include explicit acceptance criteria. Ba
 ## 3. Dispatch
 Call `antigravity_dispatch` (default `mode: "plan"` = read-only; use `"accept-edits"` only when the task must change files). Independent tasks: use `wait: false` and poll `antigravity_list_tasks`.
 - `action: keep_local` -> do it locally or in Claude. Do not retry with `force` unless the user insists.
+- `status: EMPTY_RESPONSE` -> the headless agent hit a permission wall (it cannot ask). Read `denied_commands` and `suggested_allow`; retry ONCE with `allow_commands` only if those commands are safe for the task. Do not retry blindly: each failed call still burns quota.
 - `action: defer` -> report when the window resets (`resets_at`) and continue with other work.
 
 ## 4. Review (never skip)

@@ -117,11 +117,19 @@ export async function getQuota(deps = {}) {
   return { ok: u.ok, error: u.error, usage: u.usage, decision_preview: preview, read_at: new Date().toISOString() };
 }
 
-function wrapPrompt(prompt, maxWords) {
+// Mensaje que se antepone al formato de respuesta. Evita dos fallos medidos en pruebas reales:
+//  - modelos que usan comandos fuera de la allow-list (p. ej. `find ... | sort`) y quedan sin respuesta;
+//  - modelos que en vez de responder escriben un plan y esperan aprobacion.
+export function wrapPrompt(prompt, maxWords, allow = DEFAULT_ALLOW_COMMANDS) {
+  const examples = ["find", "sort", "cat", "sed", "awk"].filter((c) => !allow.includes(c)).slice(0, 3);
   return [
     prompt.trim(),
     "",
     "---",
+    "REGLAS DE EJECUCION (obligatorias):",
+    "- Responde directamente en tu respuesta final. No crees planes, artefactos ni archivos para reportar, y no esperes aprobacion.",
+    `- En el shell SOLO puedes usar estos comandos: ${allow.join(", ")}. No uses ni encadenes ningun otro comando${examples.length ? ` (por ejemplo ${examples.join(", ")})` : ""}: la ejecucion es no interactiva y todo lo no permitido se deniega y te deja sin respuesta. Para listar archivos usa ls y para leerlos usa tu herramienta de lectura de archivos.`,
+    "",
     `FORMATO DE RESPUESTA (obligatorio, maximo ${maxWords} palabras):`,
     "1) RESULTADO: lo que lograste, en 1-3 lineas.",
     "2) ARCHIVOS: rutas modificadas o relevantes.",
@@ -152,6 +160,64 @@ export function parseAgyJson(stdout) {
   }
 }
 
+// Parsea la salida de agy en cualquiera de sus formatos:
+//  - json:        un unico objeto {status, response, usage, denied_actions, ...}
+//  - stream-json: NDJSON de eventos. El ultimo es {event:"result", result:{...}} y los
+//                 step_update de herramientas denegadas traen la linea de comando completa.
+// Devuelve { parsed, prefix, deniedCommands }.
+export function parseAgyOutput(stdout) {
+  const text = String(stdout || "").trim();
+  if (!text) return { parsed: null, prefix: "", deniedCommands: [] };
+
+  const deniedCommands = [];
+  const nonJson = [];
+  let result = null;
+  for (const line of text.split("\n")) {
+    let obj;
+    try {
+      obj = JSON.parse(line);
+    } catch {
+      nonJson.push(line);
+      continue;
+    }
+    if (!obj || typeof obj !== "object") continue;
+    if (obj.event === "result" && obj.result && typeof obj.result === "object") {
+      result = obj.result;
+    } else if (obj.event === "step_update") {
+      const info = obj.step_update && obj.step_update.tool_info;
+      const message = info && info.error && info.error.message;
+      const commandLine = info && info.parameters && info.parameters.CommandLine;
+      if (typeof message === "string" && /permission check failed/i.test(message) && typeof commandLine === "string") {
+        if (!deniedCommands.includes(commandLine)) deniedCommands.push(commandLine);
+      }
+    } else if (!obj.event && typeof obj.status === "string") {
+      result = obj; // formato json clasico en una sola linea
+    }
+  }
+  if (result) return { parsed: result, prefix: nonJson.join("\n").trim(), deniedCommands };
+
+  // json multilinea u otra salida: reutiliza el parser clasico.
+  return { ...parseAgyJson(text), deniedCommands };
+}
+
+/**
+ * A partir de las lineas de comando denegadas, calcula que NOMBRES habria que permitir
+ * (excluye los ya permitidos y los peligrosos) para sugerirlos en allow_commands.
+ */
+export function suggestAllowCommands(deniedCommands, allowed = DEFAULT_ALLOW_COMMANDS) {
+  const names = new Set();
+  for (const line of deniedCommands || []) {
+    for (const segment of String(line).split(/\|\||&&|\||;|\n/)) {
+      const first = segment.trim().split(/\s+/)[0] || "";
+      const name = first.split("/").pop();
+      if (!COMMAND_NAME_RE.test(name)) continue;
+      if (allowed.includes(name) || BLOCKED_ALLOW_COMMANDS.has(name.toLowerCase())) continue;
+      names.add(name);
+    }
+  }
+  return [...names];
+}
+
 /** Ejecuta un agente de Antigravity en modo no interactivo. Nunca lanza. */
 export async function runAgy({
   prompt,
@@ -166,12 +232,12 @@ export async function runAgy({
 }) {
   const allow = buildAllowList(allowCommands);
   const settings = JSON.stringify({ permissions: { allow: allow.map((c) => `command(${c})`) } });
-  const args = ["-p", prompt, "--model", model, "--mode", mode, "--output-format", "json", "--settings", settings];
+  const args = ["-p", prompt, "--model", model, "--mode", mode, "--output-format", "stream-json", "--settings", settings];
   if (sandbox) args.push("--sandbox");
   for (const d of addDirs) args.push("--add-dir", d);
 
   const res = await runProcess(bin, args, { cwd, timeoutMs: timeoutS * 1000 });
-  const { parsed, prefix } = parseAgyJson(res.out);
+  const { parsed, prefix, deniedCommands } = parseAgyOutput(res.out);
 
   if (!parsed) {
     return {
@@ -181,6 +247,8 @@ export async function runAgy({
       error: res.timedOut ? `agy excedio ${timeoutS}s` : (res.err.trim() || res.out.trim() || `agy salio con codigo ${res.code}`).slice(0, 2000),
       usage: null,
       denied_actions: [],
+      denied_commands: [],
+      suggested_allow: [],
     };
   }
 
@@ -190,15 +258,24 @@ export async function runAgy({
   // Un "SUCCESS" con respuesta vacia es un fallo silencioso (gasto cuota sin resultado): se reporta como tal.
   const empty = success && response.trim() === "";
 
+  const uniqueCmds = [...new Set(deniedCommands || [])];
+  const suggested = suggestAllowCommands(uniqueCmds, allow);
+
   let error = null;
   if (!success) {
     error = String(parsed.error || parsed.status || "fallo desconocido").slice(0, 2000);
   } else if (empty) {
     const names = denied.map((d) => d.display_name || d.action).filter(Boolean);
-    error =
-      names.length > 0
-        ? `El agente termino sin respuesta porque se denegaron permisos (${names.join(", ")}). Reintenta con allow_commands con los comandos necesarios. ${prefix}`.trim().slice(0, 2000)
-        : `El agente termino sin respuesta. ${prefix}`.trim().slice(0, 2000);
+    if (names.length > 0 || uniqueCmds.length > 0) {
+      const detail = uniqueCmds.length > 0 ? ` Comandos denegados: ${uniqueCmds.map((c) => "`" + c.slice(0, 160) + "`").join("; ")}.` : "";
+      const hint =
+        suggested.length > 0
+          ? ` Reintenta con allow_commands: ${JSON.stringify(suggested)} si son seguros.`
+          : " Reintenta con allow_commands con los comandos necesarios.";
+      error = `El agente termino sin respuesta porque se denegaron permisos (${names.join(", ") || "command"}).${detail}${hint} ${prefix}`.trim().slice(0, 2000);
+    } else {
+      error = `El agente termino sin respuesta. ${prefix}`.trim().slice(0, 2000);
+    }
   }
 
   return {
@@ -210,6 +287,8 @@ export async function runAgy({
     num_turns: parsed.num_turns ?? null,
     usage: parsed.usage || null,
     denied_actions: denied,
+    denied_commands: uniqueCmds,
+    suggested_allow: suggested,
     error,
   };
 }
@@ -283,7 +362,7 @@ export async function dispatchTask(store, args = {}, deps = {}) {
 
   const execute = async () => {
     try {
-      const wrapped = wrapPrompt(prompt, Math.round(digestChars / 6));
+      const wrapped = wrapPrompt(prompt, Math.round(digestChars / 6), buildAllowList(allow_commands));
       const res = await run({
         prompt: wrapped,
         model: decision.model,
@@ -311,6 +390,7 @@ export async function dispatchTask(store, args = {}, deps = {}) {
           num_turns: res.num_turns ?? null,
           usage: res.usage,
           denied_actions: res.denied_actions || [],
+          denied_commands: res.denied_commands || [],
           output_path: outputPath,
         }),
         completed_by: "antigravity",
@@ -327,6 +407,8 @@ export async function dispatchTask(store, args = {}, deps = {}) {
         digest,
         usage: res.usage,
         denied_actions: res.denied_actions || [],
+        denied_commands: res.denied_commands || [],
+        suggested_allow: res.suggested_allow || [],
         output_path: outputPath,
         conversation_id: res.conversation_id || null,
       };
