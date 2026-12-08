@@ -1,0 +1,14 @@
+{
+  "mcpServers": {
+    "antigravity-bridge": {
+      "command": "node",
+      "args": [
+        "${CLAUDE_PLUGIN_ROOT}/mcp-server/server.mjs"
+      ],
+      "env": {
+        "ANTIGRAVITY_BRIDGE_DIR": "${HOME}/.antigravity-claude-bridge",
+        "ANTIGRAVITY_BRAIN_DIR": "${HOME}/.gemini/antigravity/brain"
+      }
+    }
+  }
+}

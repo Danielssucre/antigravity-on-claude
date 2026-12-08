@@ -1,0 +1,33 @@
+{
+  "name": "antigravity-on-claude",
+  "version": "1.0.0",
+  "description": "Bidirectional Claude Plugin & MCP Bridge connecting Claude (Web, Desktop, Code) with Antigravity.",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Danielssucre/antigravity-on-claude.git"
+  },
+  "homepage": "https://github.com/Danielssucre/antigravity-on-claude#readme",
+  "type": "module",
+  "main": "mcp-server/server.mjs",
+  "bin": {
+    "antigravity-bridge-mcp": "./mcp-server/server.mjs",
+    "antigravity-bridge-cli": "./scripts/antigravity-cli.mjs"
+  },
+  "scripts": {
+    "start": "node mcp-server/server.mjs",
+    "start:http": "node mcp-server/server.mjs --http",
+    "cli": "node scripts/antigravity-cli.mjs",
+    "test": "node --test tests/bridge.test.mjs"
+  },
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "keywords": [
+    "claude-plugin",
+    "antigravity",
+    "mcp",
+    "bridge",
+    "multi-agent"
+  ],
+  "license": "MIT"
+}

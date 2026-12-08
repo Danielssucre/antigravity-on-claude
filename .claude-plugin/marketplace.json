@@ -1,0 +1,19 @@
+{
+  "name": "antigravity-bridge-marketplace",
+  "owner": {
+    "name": "Daniel Suarez Sucre"
+  },
+  "metadata": {
+    "description": "Custom plugin marketplace for bridging Claude with Antigravity.",
+    "version": "1.0.0"
+  },
+  "plugins": [
+    {
+      "name": "antigravity-bridge",
+      "source": "./",
+      "description": "Bidirectional MCP bridge, skills, and slash commands connecting Claude with Antigravity.",
+      "version": "1.0.0",
+      "category": "development"
+    }
+  ]
+}
