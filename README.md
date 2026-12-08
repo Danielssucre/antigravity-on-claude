@@ -49,11 +49,24 @@ Todas las pruebas usan la misma tarea de solo lectura (`"lista los archivos .mjs
 | `gemini-4-neon-high` | +reglas, `plan` | Correcto | 34,784 (+71,948 caché) | 46.0 | sin cambio visible (17%→17% / 82%→82%; resolución de 1%) |
 | `gemini-4-carbon-medium` | base, `plan` | **Falló**: escribió `implementation_plan.md` y pidió aprobación | 35,251 (+73,081 caché) | 60.1 | ~1% (18%→17%) / 4% (89%→85%) |
 | `gemini-4-carbon-medium` | +reglas, `plan` | Correcto | 31,166 (+48,167 caché) | 30.1 | ~1% (17%→16%) / 2% (82%→80%) |
+| `gemini-4-hydrogen-medium` | +reglas, `plan` | Correcto | 29,959 (+23,995 caché) | 15.4 | sin cambio visible (16%→17% / 80%→80%) |
 
 **Causa del fallo de `neon-high` (medida con `--output-format stream-json`):** ejecutó `find mcp-server -name "*.mjs" | sort && wc -l mcp-server/router.mjs`. La verificación de permisos evalúa cada comando de la línea y `find` y `sort` no estaban en la lista de permitidos. Se reprodujo en modos `plan` y `accept-edits`: no era un problema de modo ni de calidad del modelo. Con las reglas de ejecución en el prompt, el mismo modelo usó solo `ls` y `wc` y respondió bien.
 
+**Tarea de razonamiento sobre dos archivos (candidatos a la ruta `standard`)**
+
+La tarea anterior es demasiado fácil para distinguir calidad, así que se probó otra: *"en `dispatchTask`, si `readUsage` falla y devuelve un `usage` vacío, ¿qué ocurre exactamente? (a) acción del router y por qué, (b) si se crea tarea en el bus y se lanza `agy`, (c) cómo forzar la delegación; cita archivo y función"*. Respuesta de referencia, verificada a mano en el código: (a) `keep_local`, por la guarda `pressure === "unknown" && !force` en `decide` (`router.mjs`); (b) no se crea tarea ni se lanza `agy`: `dispatchTask` devuelve `dispatched: false` (`dispatch.mjs`); (c) `force: true` salta la guarda.
+
+| Modelo | (a) | (b) | (c) | Segundos | Tokens totales |
+| :--- | :---: | :---: | :---: | ---: | ---: |
+| `gemini-4-hydrogen-medium` | ✓ | ✓ | ✓ | 23.6 | 46,612 (+67,073 caché) |
+| `gemini-4-carbon-medium` | ✓ | ✓ | ✓ (y cita además `server.mjs`) | 73.0 | 58,603 (+140,045 caché) |
+
+Los números de línea que citaron ambos modelos coinciden con el código (comprobado con `grep`). Las dos llamadas juntas movieron la cuota de 17%→15% (semanal) y 80%→76% (5 h). Con respuestas igual de correctas, `hydrogen-medium` fue ~3 veces más rápido y gastó ~20% menos tokens, así que **se mantiene como ruta `standard` por defecto** (`DEFAULT_ROUTES` sin cambios). `carbon-medium` fue algo más exhaustivo; con una sola tarea no se puede afirmar que sea mejor en calidad fina.
+
 **Limitaciones conocidas**
-- Tres modelos tienen una ejecución correcta registrada (n=1 cada uno): `hydrogen-low` (ruta `bulk`), `neon-high` (ruta `hard`) y `carbon-medium`. Los demás niveles (`hydrogen-medium`, que es la ruta `standard` por defecto en presión normal, `carbon-low/high`, `neon-*`) y los modelos Claude/GPT de Antigravity **no están validados**. Con las reglas de ejecución, `carbon-medium` pasó de fallar a responder bien y fue más rápido que `neon-high` en esta tarea; no basta una medición para cambiar las rutas por defecto.
+- Cuatro modelos tienen ejecuciones correctas registradas, con 1 o 2 mediciones cada uno: `hydrogen-low` (ruta `bulk`), `hydrogen-medium` (ruta `standard`), `neon-high` (ruta `hard`) y `carbon-medium`. Los demás niveles (`carbon-low/high`, `hydrogen-high/xhigh`, `neon` con otro esfuerzo) y los modelos Claude/GPT de Antigravity **no están validados**. Con las reglas de ejecución, `carbon-medium` pasó de fallar a responder bien. La tarea de razonamiento solo se probó con los dos candidatos a `standard`; `neon-high` (`hard`) no se probó con ella.
+- Las lecturas de cuota tienen resolución de 1% y son ruidosas (el % semanal llegó a subir de 16% a 17% entre dos lecturas), así que los costos por llamada son aproximados.
 - `agy` en modo headless no puede pedir permisos: lo que no esté en la lista se deniega y el agente queda sin respuesta. `dispatch` lo reporta como `EMPTY_RESPONSE`, con los comandos denegados (`denied_commands`) y los nombres sugeridos para `allow_commands` (`suggested_allow`).
 - `find` está fuera de la lista por defecto a propósito (`-exec` y `-delete` permitirían modificar archivos aunque el modo sea `plan`). Se puede habilitar por llamada con `allow_commands: ["find"]` si la tarea lo justifica.
 - Cada llamada a `agy` consume ~25–35K tokens de entrada (parte por caché en llamadas consecutivas): agrupa tareas pequeñas.
