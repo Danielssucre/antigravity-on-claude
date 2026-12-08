@@ -48,11 +48,12 @@ Todas las pruebas usan la misma tarea de solo lectura (`"lista los archivos .mjs
 | `gemini-4-neon-high` | base, `plan` | **Falló**: respuesta vacía | 25,939 | 27.7 | ~1% (19%→18%) / 2% (91%→89%) |
 | `gemini-4-neon-high` | +reglas, `plan` | Correcto | 34,784 (+71,948 caché) | 46.0 | sin cambio visible (17%→17% / 82%→82%; resolución de 1%) |
 | `gemini-4-carbon-medium` | base, `plan` | **Falló**: escribió `implementation_plan.md` y pidió aprobación | 35,251 (+73,081 caché) | 60.1 | ~1% (18%→17%) / 4% (89%→85%) |
+| `gemini-4-carbon-medium` | +reglas, `plan` | Correcto | 31,166 (+48,167 caché) | 30.1 | ~1% (17%→16%) / 2% (82%→80%) |
 
 **Causa del fallo de `neon-high` (medida con `--output-format stream-json`):** ejecutó `find mcp-server -name "*.mjs" | sort && wc -l mcp-server/router.mjs`. La verificación de permisos evalúa cada comando de la línea y `find` y `sort` no estaban en la lista de permitidos. Se reprodujo en modos `plan` y `accept-edits`: no era un problema de modo ni de calidad del modelo. Con las reglas de ejecución en el prompt, el mismo modelo usó solo `ls` y `wc` y respondió bien.
 
 **Limitaciones conocidas**
-- Solo `hydrogen-low` (ruta `bulk`) y `neon-high` (ruta `hard`) tienen una ejecución correcta registrada. `carbon-*` y los modelos Claude/GPT de Antigravity **no están validados**; `carbon-medium` no se volvió a probar con las reglas de ejecución.
+- Tres modelos tienen una ejecución correcta registrada (n=1 cada uno): `hydrogen-low` (ruta `bulk`), `neon-high` (ruta `hard`) y `carbon-medium`. Los demás niveles (`hydrogen-medium`, que es la ruta `standard` por defecto en presión normal, `carbon-low/high`, `neon-*`) y los modelos Claude/GPT de Antigravity **no están validados**. Con las reglas de ejecución, `carbon-medium` pasó de fallar a responder bien y fue más rápido que `neon-high` en esta tarea; no basta una medición para cambiar las rutas por defecto.
 - `agy` en modo headless no puede pedir permisos: lo que no esté en la lista se deniega y el agente queda sin respuesta. `dispatch` lo reporta como `EMPTY_RESPONSE`, con los comandos denegados (`denied_commands`) y los nombres sugeridos para `allow_commands` (`suggested_allow`).
 - `find` está fuera de la lista por defecto a propósito (`-exec` y `-delete` permitirían modificar archivos aunque el modo sea `plan`). Se puede habilitar por llamada con `allow_commands: ["find"]` si la tarea lo justifica.
 - Cada llamada a `agy` consume ~25–35K tokens de entrada (parte por caché en llamadas consecutivas): agrupa tareas pequeñas.
