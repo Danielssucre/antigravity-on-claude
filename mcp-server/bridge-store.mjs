@@ -2,6 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import os from "node:os";
 import crypto from "node:crypto";
+import { WorkspaceOps } from "./workspace-ops.mjs";
 
 const SAFE_KEY_RE = /^[a-zA-Z0-9._-]{1,128}$/;
 const ALLOWED_ROLES = new Set(["claude", "antigravity"]);
@@ -42,8 +43,10 @@ function safeReadJson(filePath, fallback) {
 
 export class BridgeStore {
   constructor(options = {}) {
-    const bridgeEnv = options.bridgeDir || process.env.ANTIGRAVITY_BRIDGE_DIR || path.join(os.homedir(), ".antigravity-claude-bridge");
-    const brainEnv = options.brainDir || process.env.ANTIGRAVITY_BRAIN_DIR || path.join(os.homedir(), ".gemini", "antigravity", "brain");
+    const bridgeEnv =
+      options.bridgeDir || process.env.ANTIGRAVITY_BRIDGE_DIR || path.join(os.homedir(), ".antigravity-claude-bridge");
+    const brainEnv =
+      options.brainDir || process.env.ANTIGRAVITY_BRAIN_DIR || path.join(os.homedir(), ".gemini", "antigravity", "brain");
 
     this.bridgeDir = path.resolve(resolveHome(bridgeEnv));
     this.brainDir = path.resolve(resolveHome(brainEnv));
@@ -52,6 +55,11 @@ export class BridgeStore {
     this.eventsFile = path.join(this.bridgeDir, "events.jsonl");
 
     this.ensureInitialized();
+
+    this.workspace = new WorkspaceOps({
+      workspaceRoot: options.workspaceRoot,
+      onAudit: (type, details) => this.appendEvent(type, details),
+    });
   }
 
   ensureInitialized() {
@@ -81,9 +89,30 @@ export class BridgeStore {
 
     return {
       ok: true,
+      version: "2.0.0",
+      system: {
+        platform: process.platform,
+        arch: process.arch,
+        hostname: os.hostname(),
+      },
+      workspace_root: this.workspace.workspaceRoot,
       bridge_dir: this.bridgeDir,
       antigravity_brain_dir: this.brainDir,
       antigravity_brain_detected: brainExists,
+      capabilities: [
+        "list_projects",
+        "list_dir",
+        "find_files",
+        "grep_search",
+        "read_file",
+        "write_file",
+        "edit_file",
+        "mkdir_or_move",
+        "run_command",
+        "artifacts_read_write",
+        "task_bus",
+        "shared_context",
+      ],
       tasks_summary: {
         total: tasks.length,
         ...counts,
@@ -411,7 +440,6 @@ export class BridgeStore {
       };
     }
 
-    // Head & Tail Guard: preserve beginning and end of large artifacts
     const half = Math.floor(cap / 2);
     const head = raw.slice(0, half);
     const tail = raw.slice(-half);
@@ -420,6 +448,57 @@ export class BridgeStore {
       bytes: totalBytes,
       truncated: true,
       content: `${head}\n\n... [TRUNCATED BY HEAD & TAIL GUARD: ${totalBytes} bytes total, cap ${cap} bytes] ...\n\n${tail}`,
+    };
+  }
+
+  writeArtifact({ conversation_id = "claude-shared", filename, content, overwrite = true } = {}) {
+    if (!conversation_id || !SAFE_KEY_RE.test(conversation_id)) {
+      throw new Error("Invalid conversation_id format");
+    }
+    if (!filename || typeof filename !== "string" || filename.includes("/") || filename.includes("\\") || filename.includes("..")) {
+      throw new Error("Invalid filename (must be a clean filename without path separators)");
+    }
+    if (filename.startsWith(".") || BLOCKED_FILENAME_RE.test(filename)) {
+      throw new Error("Access denied: blocked sensitive filename");
+    }
+    const ext = path.extname(filename).toLowerCase();
+    if (!ALLOWED_ARTIFACT_EXTS.has(ext)) {
+      throw new Error(`Unsupported artifact extension (${ext}). Allowed: ${[...ALLOWED_ARTIFACT_EXTS].join(", ")}`);
+    }
+    if (typeof content !== "string") {
+      throw new Error("content must be a string");
+    }
+    if (content.length > MAX_PAYLOAD_CHARS) {
+      throw new Error(`content exceeds max length of ${MAX_PAYLOAD_CHARS} characters`);
+    }
+
+    fs.mkdirSync(this.brainDir, { recursive: true });
+    const rootReal = fs.realpathSync(this.brainDir);
+    const convDir = path.join(rootReal, conversation_id);
+    fs.mkdirSync(convDir, { recursive: true });
+
+    const realConv = fs.realpathSync(convDir);
+    if (!realConv.startsWith(rootReal + path.sep)) {
+      throw new Error("Access denied: conversation directory escapes brain root");
+    }
+
+    const target = path.join(realConv, filename);
+    if (fs.existsSync(target) && !overwrite) {
+      throw new Error(`Artifact already exists and overwrite=false: ${conversation_id}/${filename}`);
+    }
+
+    const tmp = `${target}.tmp.${process.pid}.${crypto.randomBytes(6).toString("hex")}`;
+    fs.writeFileSync(tmp, content, { encoding: "utf8", mode: 0o644 });
+    fs.renameSync(tmp, target);
+
+    const bytes = Buffer.byteLength(content, "utf8");
+    this.appendEvent("artifact_written", { artifact_path: `${conversation_id}/${filename}`, bytes });
+
+    return {
+      ok: true,
+      artifact_path: `${conversation_id}/${filename}`,
+      full_path: target,
+      bytes,
     };
   }
 }

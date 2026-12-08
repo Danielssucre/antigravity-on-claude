@@ -1,7 +1,7 @@
 {
   "name": "antigravity-on-claude",
-  "version": "1.0.0",
-  "description": "Bidirectional Claude Plugin & MCP Bridge connecting Claude (Web, Desktop, Code) with Antigravity.",
+  "version": "2.0.0",
+  "description": "Full Antigravity IDE & Workspace Runtime inside Claude: 18 MCP tools for project discovery, code search, surgical file editing, shell execution, artifacts R/W, and multi-agent task sync.",
   "repository": {
     "type": "git",
     "url": "https://github.com/Danielssucre/antigravity-on-claude.git"

@@ -1,84 +1,46 @@
-# Antigravity on Claude (`antigravity-bridge`)
+# Antigravity on Claude v2.0 (`antigravity-bridge`)
 
-Plugin nativo de **Claude** (compatible con **Claude.ai Plugins**, **Claude Code** y **Claude Desktop**) + **Servidor MCP de doble transporte (stdio y HTTP)** sin dependencias externas (`Node.js >= 18`), diseñado para conectar bidireccionalmente a **Claude** con **Antigravity** a costo **$0.00 USD**.
+**Runtime completo de Antigravity IDE dentro de Claude** (compatible con **Claude.ai Plugins**, **Claude Code** y **Claude Desktop**) + **Servidor MCP v2.0 de doble transporte (`stdio` y `--http`)** con **0 dependencias externas** (`Node.js >= 18`), costo **$0.00 USD**.
 
-## Qué resuelve
+## 18 Herramientas MCP (`antigravity_*`)
 
-- **Cola bidireccional de tareas (`antigravity_send_task`, `antigravity_list_tasks`, `antigravity_complete_task`)**: Claude delega tareas técnicas con criterios de aceptación a Antigravity (y viceversa) con persistencia atómica en `~/.antigravity-claude-bridge/`.
-- **Memoria de contexto compartida (`antigravity_share_context`, `antigravity_read_context`)**: Especificaciones, contratos de API, decisiones arquitectónicas o diffs compartidos sin copiar y pegar entre ventanas.
-- **Lectura segura de artefactos de Antigravity (`antigravity_list_artifacts`, `antigravity_read_artifact`)**: Claude puede inspeccionar directamente planes y walkthroughs (`.md`, `.json`, `.yaml`) de `~/.gemini/antigravity/brain/` con protección contra *path traversal*, bloqueo de symlinks y archivos sensibles (`.env`, `auth.json`), y *Head & Tail Guard* (32 KB por defecto).
-- **Skill y Slash Commands nativos de Claude**: `/ag-send`, `/ag-sync`, `/ag-status` y el skill `antigravity-bridge`.
+### 1. Descubrimiento de Proyectos y Búsqueda de Código
+- `antigravity_list_projects` — Descubre repositorios Git y proyectos en tu Mac (`branch`, `remote`, ruta y fecha), con filtro `query` (p. ej. `"soberano"`).
+- `antigravity_list_dir` — Lista carpetas y archivos dentro de `$HOME` con tamaños y timestamps.
+- `antigravity_find_files` — Búsqueda recursiva rápida por glob (`*.py`, `*.ts`) o subcadena.
+- `antigravity_grep_search` — Búsqueda de texto o regex en código con coincidencias exactas `archivo:línea`.
 
-## Estructura del Plugin
+### 2. Lectura, Creación y Edición Quirúrgica de Archivos
+- `antigravity_read_file` — Lee código con numeración `1..N`, rangos `start_line..end_line` y *Head & Tail Guard* (`64 KB`).
+- `antigravity_write_file` — Crea, sobrescribe o anexa archivos de forma atómica (`.tmp` + `renameSync`).
+- `antigravity_edit_file` — Reemplazo quirúrgico exacto (`target_content` → `replacement_content`) sin reescribir archivos completos.
+- `antigravity_mkdir_or_move` — Crea directorios (`mkdir`) o mueve/renombra rutas (`move`) sin riesgo de borrado accidental.
 
-```text
-antigravity-on-claude/
-├── .claude-plugin/
-│   ├── plugin.json          # Manifiesto oficial del plugin de Claude
-│   └── marketplace.json     # Manifiesto de marketplace (importación directa por GitHub)
-├── .github/workflows/
-│   └── ci.yml               # CI automático en GitHub Actions (Node 20 & 22)
-├── .mcp.json                # Registro automático del servidor MCP local (stdio)
-├── mcp-server/
-│   ├── server.mjs           # Servidor MCP JSON-RPC 2.0 (stdio + --http)
-│   └── bridge-store.mjs     # Almacenamiento atómico + lector seguro de artefactos
-├── skills/
-│   └── antigravity-bridge/
-│       └── SKILL.md         # Skill de colaboración Claude <-> Antigravity
-├── commands/
-│   ├── ag-send.md           # Comando /ag-send
-│   ├── ag-sync.md           # Comando /ag-sync
-│   └── ag-status.md         # Comando /ag-status
-├── scripts/
-│   └── antigravity-cli.mjs  # CLI complementario para Antigravity / terminal
-└── tests/
-    └── bridge.test.mjs      # Suite E2E y pruebas de seguridad
-```
+### 3. Ejecución Controlada de Terminal y Git
+- `antigravity_run_command` — Ejecuta comandos (`git`, `npm test`, `node`, `python3`, `pytest`, etc.) en cualquier `cwd` de tu workspace con timeout (`15s`–`60s`) y firewall contra comandos destructivos o extracción de credenciales.
 
-## Instalación y Conexión
+### 4. Artefactos de Antigravity Brain (Lectura + Escritura)
+- `antigravity_list_artifacts`, `antigravity_read_artifact`, `antigravity_write_artifact` — Lee y crea planes/reportes directamente en `~/.gemini/antigravity/brain/`.
 
-### 1. En Claude.ai (Plugins → "Agregar ⌄")
-1. En **claude.ai → Plugins → Agregar ⌄**, importa el repositorio `Danielssucre/antigravity-on-claude` (Claude detecta `.claude-plugin/marketplace.json` y `.claude-plugin/plugin.json`).
-3. Si usas **Claude.ai Web** como conector remoto MCP, levanta el servidor en modo HTTP con token:
-   ```bash
-   BRIDGE_AUTH_TOKEN="tu-token-seguro" node mcp-server/server.mjs --http --port 8787
-   ```
-   y expón `http://127.0.0.1:8787/mcp` mediante tu túnel HTTPS (p. ej., Cloudflare Tunnel) en **Agregar → Conector personalizado**.
+### 5. Cola Multi-Agente y Memoria Compartida
+- `antigravity_status`, `antigravity_send_task`, `antigravity_list_tasks`, `antigravity_complete_task`, `antigravity_share_context`, `antigravity_read_context`.
 
-### 2. En Claude Code (Local)
+## Blindaje de Seguridad (Némesis v2.0)
+
+- **Firewall de Credenciales**: Bloquea lecturas/escrituras sobre `~/.ssh`, `~/.aws`, `~/.gnupg`, `Keychains`, `Cookies`, `.env*`, `auth.json`, `*.pem`, `*.key`, `id_rsa` y symlinks que escapen de `$HOME`.
+- **Autenticación Criptográfica de 256 bits en HTTP**: En modo `--http` con `BRIDGE_AUTH_TOKEN`, acepta tanto `Authorization: Bearer <token>` como URL de capacidad `/mcp/<token>` (ideal para `claude.ai` sobre HTTPS).
+
+## Conexión Rápida en `claude.ai`
+
 ```bash
-claude --plugin-dir /Users/danielsuarezsucre/Downloads/plugin1
+export BRIDGE_AUTH_TOKEN="$(openssl rand -hex 32)"
+node mcp-server/server.mjs --http --port 8787
+# En otra terminal:
+cloudflared tunnel --url http://127.0.0.1:8787
 ```
-O añade el directorio como marketplace local desde `/plugin`.
+Pega `https://<tu-tunel>.trycloudflare.com/mcp/$BRIDGE_AUTH_TOKEN` en **claude.ai → Plugins → Agregar → Agregar conector personalizado**.
 
-### 3. En Claude Desktop (`claude_desktop_config.json`)
-```json
-{
-  "mcpServers": {
-    "antigravity-bridge": {
-      "command": "node",
-      "args": ["/Users/danielsuarezsucre/Downloads/plugin1/mcp-server/server.mjs"]
-    }
-  }
-}
-```
-
-### 4. Desde Antigravity / Terminal
-```bash
-# Ver estado del puente
-node scripts/antigravity-cli.mjs status
-
-# Leer tareas enviadas por Claude
-node scripts/antigravity-cli.mjs inbox --recipient antigravity --status pending
-
-# Completar una tarea con evidencia
-node scripts/antigravity-cli.mjs complete --id <task_id> --summary "Hecho" --verification "npm test OK"
-
-# Enviar una tarea de Antigravity hacia Claude
-node scripts/antigravity-cli.mjs send --title "Revisar arquitectura" --prompt "Audita el diseño en src/"
-```
-
-## Verificación (Tests)
+## Tests E2E + Seguridad
 
 ```bash
 npm test

@@ -1,29 +1,34 @@
 ---
 name: antigravity-bridge
-description: Collaborate bidirectionally with Antigravity via the local/HTTP MCP bridge. Use when delegating implementation or verification tasks to Antigravity, sharing architectural context/specs between Claude and Antigravity, checking pending cross-agent tasks, or reading Antigravity's generated artifacts (plans, walkthroughs, reports).
+description: Operate directly on the user's computer as if running inside Antigravity IDE. Discover Git projects, list directories, search files and code, read/create/surgically edit files, run terminal/git/test commands, read/write Antigravity brain artifacts, and coordinate tasks with Antigravity.
 ---
 
-# Antigravity Bridge Skill
+# Antigravity Bridge v2.0 — Full IDE & Workspace Runtime Skill
 
-Use this skill whenever the user wants Claude and Antigravity to work together on the same codebase, share decisions, or hand off tasks without manual copy-pasting.
+Use these 18 MCP tools to work directly on the user's local projects and files without asking them to copy-paste code.
 
-## Available MCP Tools
+## Toolset Overview (18 Tools)
 
-1. `antigravity_status` — Verify bridge health, pending queue counts, and Antigravity brain directory availability.
-2. `antigravity_send_task` — Dispatch a concrete task from `claude` to `antigravity` (include `title`, `prompt`, `workspace`, `files`, and `priority`).
-3. `antigravity_list_tasks` — Inspect pending, in-progress, completed, or failed tasks for either agent.
-4. `antigravity_complete_task` — Mark a task assigned to `claude` as `in_progress`, `completed`, or `failed` with `summary`, `modified_files`, and `verification`.
-5. `antigravity_share_context` — Save an architectural spec, review verdict, or API contract under a stable key (e.g., `arch-decision-01`) so Antigravity can read it directly.
-6. `antigravity_read_context` — Read shared context keys published by Antigravity (omit `key` to list all available keys).
-7. `antigravity_list_artifacts` — List recent Markdown/JSON/YAML artifacts produced by Antigravity in `~/.gemini/antigravity/brain/`.
-8. `antigravity_read_artifact` — Read an Antigravity artifact safely (path-traversal protected, Head & Tail Guard capped).
+### 1. Project & Code Discovery
+- `antigravity_list_projects(query?, max_depth?, limit?)` — **Call this FIRST** whenever the user asks what projects they have or names a project (e.g., `"soberano"`).
+- `antigravity_list_dir(path?, show_hidden?, limit?)` — Explore directory contents inside `$HOME`.
+- `antigravity_find_files(directory?, pattern?, max_depth?, limit?)` — Find files by glob (`*.py`, `*.ts`) or name substring.
+- `antigravity_grep_search(query, search_path?, is_regex?, case_insensitive?, file_ext?, limit?)` — Search across codebases and get exact `file:line` matches.
 
-## Standard Collaboration Workflow
+### 2. File Read, Create & Surgical Edit
+- `antigravity_read_file(path, start_line?, end_line?, line_numbers?)` — Read files with 1-indexed line numbers and Head & Tail Guard.
+- `antigravity_write_file(path, content, overwrite?, append?)` — Atomically create, overwrite, or append files (auto-creates parent dirs).
+- `antigravity_edit_file(path, target_content, replacement_content, allow_multiple?)` — Perform exact surgical edits without rewriting whole files.
+- `antigravity_mkdir_or_move(action, path, dest_path?)` — Create folders (`mkdir`) or rename/move files (`move`) safely.
 
-1. **Check State First**: Call `antigravity_status` and `antigravity_list_tasks(status="pending")` before starting a cross-agent handoff.
-2. **Pull Context Before Advising**: Use `antigravity_read_context` or `antigravity_list_artifacts` + `antigravity_read_artifact` to inspect Antigravity's latest implementation plans or walkthroughs.
-3. **Delegate with Precision**: When calling `antigravity_send_task`, always provide:
-   - Exact `workspace` path and target `files`
-   - Clear acceptance criteria and verification command(s)
-   - `sender: "claude"`, `recipient: "antigravity"`
-4. **Close the Loop**: When completing a task sent by Antigravity (`recipient: "claude"`), call `antigravity_complete_task` with `completed_by: "claude"` and concrete evidence.
+### 3. Shell & Verification Execution
+- `antigravity_run_command(command, cwd?, timeout_ms?)` — Run `git`, `npm test`, `node`, `python3`, `pytest`, builds, and inspections directly in the project's `cwd`.
+
+### 4. Antigravity Brain & Multi-Agent Bus
+- `antigravity_list_artifacts`, `antigravity_read_artifact`, `antigravity_write_artifact` — Read and author plans/reports directly in `~/.gemini/antigravity/brain/`.
+- `antigravity_status`, `antigravity_send_task`, `antigravity_list_tasks`, `antigravity_complete_task`, `antigravity_share_context`, `antigravity_read_context` — Coordinate long-running work with Antigravity.
+
+## Golden Rules
+1. Always locate the project first via `antigravity_list_projects` or `antigravity_find_files`.
+2. Always `antigravity_read_file` before calling `antigravity_edit_file` so `target_content` matches exact whitespace.
+3. Verify code changes immediately using `antigravity_run_command` (e.g., running tests or `git diff`).

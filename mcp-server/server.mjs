@@ -1,21 +1,22 @@
 #!/usr/bin/env node
 import http from "node:http";
+import crypto from "node:crypto";
 import readline from "node:readline";
 import { BridgeStore } from "./bridge-store.mjs";
 
 const SERVER_INFO = {
   name: "antigravity-bridge",
-  version: "1.0.0",
+  version: "2.0.0",
 };
 
 const PROTOCOL_VERSION = "2024-11-05";
-const MAX_HTTP_BODY_BYTES = 1024 * 1024; // 1 MB
+const MAX_HTTP_BODY_BYTES = 2 * 1024 * 1024; // 2 MB
 
 const TOOLS = [
   {
     name: "antigravity_status",
     description:
-      "Check health and status of the Antigravity <-> Claude bridge, pending task counts, shared context keys, and whether the local Antigravity brain directory is detected.",
+      "Check system info, workspace root, Antigravity brain directory, active capabilities, pending tasks, and shared context counts.",
     inputSchema: {
       type: "object",
       properties: {},
@@ -23,83 +24,140 @@ const TOOLS = [
     },
   },
   {
-    name: "antigravity_send_task",
+    name: "antigravity_list_projects",
     description:
-      "Send a structured task or delegation request from Claude to Antigravity (or vice versa). Persists atomically to the shared bridge queue.",
-    inputSchema: {
-      type: "object",
-      required: ["title", "prompt"],
-      properties: {
-        title: { type: "string", description: "Short summary title for the task (max 200 chars)." },
-        prompt: { type: "string", description: "Full technical instructions, acceptance criteria, or questions." },
-        sender: { type: "string", enum: ["claude", "antigravity"], default: "claude" },
-        recipient: { type: "string", enum: ["antigravity", "claude"], default: "antigravity" },
-        priority: { type: "string", enum: ["low", "normal", "high", "urgent"], default: "normal" },
-        workspace: { type: "string", description: "Optional target workspace path." },
-        files: {
-          type: "array",
-          items: { type: "string" },
-          description: "Optional list of relevant file paths.",
-        },
-        metadata: { type: "object", description: "Optional arbitrary JSON metadata." },
-      },
-      additionalProperties: false,
-    },
-  },
-  {
-    name: "antigravity_list_tasks",
-    description: "List tasks in the Antigravity <-> Claude bridge queue, optionally filtered by status, recipient, or sender.",
+      "Discover all Git repositories and software projects on the user's computer (inside workspace root / $HOME), including branch, remote URL, and path. Use this FIRST when the user asks what projects they have or mentions a project name.",
     inputSchema: {
       type: "object",
       properties: {
-        status: { type: "string", enum: ["pending", "in_progress", "completed", "failed"] },
-        recipient: { type: "string", enum: ["antigravity", "claude"] },
-        sender: { type: "string", enum: ["claude", "antigravity"] },
+        query: { type: "string", description: "Optional substring filter by project name or path (e.g. 'soberano')." },
+        max_depth: { type: "integer", minimum: 1, maximum: 4, default: 3 },
         limit: { type: "integer", minimum: 1, maximum: 200, default: 50 },
       },
       additionalProperties: false,
     },
   },
   {
-    name: "antigravity_complete_task",
-    description: "Update a task status (in_progress, completed, or failed) and attach result summary, modified files, and verification output.",
-    inputSchema: {
-      type: "object",
-      required: ["task_id", "summary"],
-      properties: {
-        task_id: { type: "string", description: "Task identifier returned by antigravity_send_task." },
-        status: { type: "string", enum: ["in_progress", "completed", "failed"], default: "completed" },
-        summary: { type: "string", description: "Execution summary or error report." },
-        modified_files: { type: "array", items: { type: "string" } },
-        verification: { type: "string", description: "Command output or test evidence proving completion." },
-        completed_by: { type: "string", enum: ["antigravity", "claude"], default: "antigravity" },
-      },
-      additionalProperties: false,
-    },
-  },
-  {
-    name: "antigravity_share_context",
+    name: "antigravity_list_dir",
     description:
-      "Publish a named context snapshot (architecture spec, review findings, API contract, or diff) to shared memory accessible by both Claude and Antigravity.",
+      "List files and subdirectories inside any directory on the user's computer (within workspace root / $HOME), with sizes and modification times.",
     inputSchema: {
       type: "object",
-      required: ["key", "content"],
       properties: {
-        key: { type: "string", description: "Safe identifier (alphanumeric, dot, underscore, hyphen)." },
-        content: { type: "string", description: "Markdown, JSON, or plain-text content to share." },
-        author: { type: "string", enum: ["claude", "antigravity"], default: "claude" },
-        tags: { type: "array", items: { type: "string" } },
+        path: { type: "string", description: "Directory path (supports '~', '~/Desktop', or absolute paths).", default: "~" },
+        show_hidden: { type: "boolean", default: false },
+        limit: { type: "integer", minimum: 1, maximum: 500, default: 200 },
       },
       additionalProperties: false,
     },
   },
   {
-    name: "antigravity_read_context",
-    description: "Read a specific shared context key, or omit 'key' to list all available shared context keys.",
+    name: "antigravity_find_files",
+    description:
+      "Recursively search for files or folders by filename pattern (glob like '*.py' or substring like 'soberano') inside a directory.",
     inputSchema: {
       type: "object",
       properties: {
-        key: { type: "string", description: "Optional context key to read. Omit to list all keys." },
+        directory: { type: "string", description: "Root directory to search within (default '~').", default: "~" },
+        pattern: { type: "string", description: "Glob pattern (e.g. '*.ts', '*config*') or filename substring." },
+        max_depth: { type: "integer", minimum: 1, maximum: 10, default: 5 },
+        limit: { type: "integer", minimum: 1, maximum: 200, default: 50 },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "antigravity_grep_search",
+    description:
+      "Search file contents across a project directory or file using exact text or regular expressions. Returns exact file:line matches.",
+    inputSchema: {
+      type: "object",
+      required: ["query"],
+      properties: {
+        search_path: { type: "string", description: "Directory or file path to search in (default '~').", default: "~" },
+        query: { type: "string", description: "Text or regex pattern to search for." },
+        is_regex: { type: "boolean", default: false },
+        case_insensitive: { type: "boolean", default: true },
+        file_ext: { type: "string", description: "Optional extension filter (e.g. '.py', '.ts', '.md')." },
+        limit: { type: "integer", minimum: 1, maximum: 200, default: 50 },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "antigravity_read_file",
+    description:
+      "Read any source code or text file on the user's computer (supports line ranges start_line..end_line and 1-indexed line numbers, protected by Head & Tail Guard).",
+    inputSchema: {
+      type: "object",
+      required: ["path"],
+      properties: {
+        path: { type: "string", description: "Path to the file (supports '~/' or absolute path)." },
+        start_line: { type: "integer", minimum: 1, description: "Optional 1-indexed start line." },
+        end_line: { type: "integer", minimum: 1, description: "Optional 1-indexed end line (inclusive)." },
+        line_numbers: { type: "boolean", default: true, description: "Prefix each line with 'N: '." },
+        max_bytes: { type: "integer", minimum: 1024, maximum: 262144, default: 65536 },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "antigravity_write_file",
+    description:
+      "Create a new file, overwrite an existing file, or append content atomically on the user's computer (parent directories are created automatically).",
+    inputSchema: {
+      type: "object",
+      required: ["path", "content"],
+      properties: {
+        path: { type: "string", description: "Target file path (supports '~/' or absolute path)." },
+        content: { type: "string", description: "Full file text content to write or append." },
+        overwrite: { type: "boolean", default: true, description: "Allow overwriting if the file already exists." },
+        append: { type: "boolean", default: false, description: "Append to the end of the file (set overwrite=false when true)." },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "antigravity_edit_file",
+    description:
+      "Perform a surgical exact replacement inside an existing file (replaces target_content with replacement_content without rewriting the entire file by hand).",
+    inputSchema: {
+      type: "object",
+      required: ["path", "target_content", "replacement_content"],
+      properties: {
+        path: { type: "string", description: "Target file path to edit." },
+        target_content: { type: "string", description: "Exact existing substring/lines to find and replace." },
+        replacement_content: { type: "string", description: "New text to replace target_content with." },
+        allow_multiple: { type: "boolean", default: false, description: "Replace all occurrences if multiple exist." },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "antigravity_mkdir_or_move",
+    description: "Create a directory recursively (action='mkdir') or move/rename a file or directory safely (action='move').",
+    inputSchema: {
+      type: "object",
+      required: ["action", "path"],
+      properties: {
+        action: { type: "string", enum: ["mkdir", "move"] },
+        path: { type: "string", description: "Directory to create (for mkdir) or source path (for move)." },
+        dest_path: { type: "string", description: "Destination path (required when action='move')." },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "antigravity_run_command",
+    description:
+      "Execute a shell command (git, npm, node, python3, pytest, ls, etc.) in a specified working directory on the user's Mac and return exit_code, stdout, and stderr.",
+    inputSchema: {
+      type: "object",
+      required: ["command"],
+      properties: {
+        command: { type: "string", description: "Shell command line to run in zsh." },
+        cwd: { type: "string", description: "Working directory for the command (default '~').", default: "~" },
+        timeout_ms: { type: "integer", minimum: 500, maximum: 60000, default: 15000 },
       },
       additionalProperties: false,
     },
@@ -107,7 +165,7 @@ const TOOLS = [
   {
     name: "antigravity_list_artifacts",
     description:
-      "List recent readable artifacts (.md, .txt, .json, .yaml) from Antigravity's local brain directory so Claude can inspect Antigravity plans and walkthroughs.",
+      "List recent readable artifacts (.md, .txt, .json, .yaml) from Antigravity's local brain directory.",
     inputSchema: {
       type: "object",
       properties: {
@@ -119,8 +177,7 @@ const TOOLS = [
   },
   {
     name: "antigravity_read_artifact",
-    description:
-      "Read a specific Antigravity artifact safely (path-traversal protected, Head & Tail Guard capped at 32 KB default).",
+    description: "Read a specific Antigravity artifact safely from ~/.gemini/antigravity/brain/.",
     inputSchema: {
       type: "object",
       required: ["artifact_path"],
@@ -134,13 +191,115 @@ const TOOLS = [
       additionalProperties: false,
     },
   },
+  {
+    name: "antigravity_write_artifact",
+    description:
+      "Create or update an artifact (.md, .txt, .json, .yaml) directly inside Antigravity's brain directory so it is immediately visible in Antigravity.",
+    inputSchema: {
+      type: "object",
+      required: ["filename", "content"],
+      properties: {
+        conversation_id: {
+          type: "string",
+          default: "claude-shared",
+          description: "Target conversation ID folder (defaults to 'claude-shared').",
+        },
+        filename: { type: "string", description: "Artifact filename (e.g. 'architecture_plan.md')." },
+        content: { type: "string", description: "Markdown/JSON/YAML content." },
+        overwrite: { type: "boolean", default: true },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "antigravity_send_task",
+    description: "Send a structured task or delegation request from Claude to Antigravity (or vice versa).",
+    inputSchema: {
+      type: "object",
+      required: ["title", "prompt"],
+      properties: {
+        title: { type: "string", description: "Short summary title for the task (max 200 chars)." },
+        prompt: { type: "string", description: "Full technical instructions, acceptance criteria, or questions." },
+        sender: { type: "string", enum: ["claude", "antigravity"], default: "claude" },
+        recipient: { type: "string", enum: ["antigravity", "claude"], default: "antigravity" },
+        priority: { type: "string", enum: ["low", "normal", "high", "urgent"], default: "normal" },
+        workspace: { type: "string", description: "Optional target workspace path." },
+        files: { type: "array", items: { type: "string" } },
+        metadata: { type: "object" },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "antigravity_list_tasks",
+    description: "List tasks in the Antigravity <-> Claude bridge queue.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        status: { type: "string", enum: ["pending", "in_progress", "completed", "failed"] },
+        recipient: { type: "string", enum: ["antigravity", "claude"] },
+        sender: { type: "string", enum: ["claude", "antigravity"] },
+        limit: { type: "integer", minimum: 1, maximum: 200, default: 50 },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "antigravity_complete_task",
+    description: "Update a task status (in_progress, completed, or failed) and attach result summary and verification output.",
+    inputSchema: {
+      type: "object",
+      required: ["task_id", "summary"],
+      properties: {
+        task_id: { type: "string" },
+        status: { type: "string", enum: ["in_progress", "completed", "failed"], default: "completed" },
+        summary: { type: "string" },
+        modified_files: { type: "array", items: { type: "string" } },
+        verification: { type: "string" },
+        completed_by: { type: "string", enum: ["antigravity", "claude"], default: "antigravity" },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "antigravity_share_context",
+    description: "Publish a named context snapshot to shared memory accessible by both Claude and Antigravity.",
+    inputSchema: {
+      type: "object",
+      required: ["key", "content"],
+      properties: {
+        key: { type: "string" },
+        content: { type: "string" },
+        author: { type: "string", enum: ["claude", "antigravity"], default: "claude" },
+        tags: { type: "array", items: { type: "string" } },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "antigravity_read_context",
+    description: "Read a specific shared context key, or omit 'key' to list all available shared context keys.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        key: { type: "string" },
+      },
+      additionalProperties: false,
+    },
+  },
 ];
 
 const RESOURCES = [
   {
     uri: "bridge://status",
-    name: "Antigravity Bridge Status",
-    description: "Live status summary of the Antigravity <-> Claude bridge.",
+    name: "Antigravity Bridge v2.0 Status",
+    description: "Live status summary of the Antigravity <-> Claude v2.0 runtime.",
+    mimeType: "application/json",
+  },
+  {
+    uri: "bridge://projects",
+    name: "Discovered Local Projects",
+    description: "All Git repositories and projects discovered inside the user's workspace root.",
     mimeType: "application/json",
   },
   {
@@ -157,8 +316,16 @@ const RESOURCES = [
   },
 ];
 
+function safeTokenMatch(expected, actual) {
+  if (!expected || !actual) return false;
+  const a = Buffer.from(String(expected), "utf8");
+  const b = Buffer.from(String(actual), "utf8");
+  if (a.length !== b.length) return false;
+  return crypto.timingSafeEqual(a, b);
+}
+
 export function createRequestHandler(store) {
-  return function handleRpcMessage(msg) {
+  return async function handleRpcMessage(msg) {
     if (!msg || typeof msg !== "object" || msg.jsonrpc !== "2.0" || typeof msg.method !== "string") {
       return {
         jsonrpc: "2.0",
@@ -167,7 +334,6 @@ export function createRequestHandler(store) {
       };
     }
 
-    // Notifications (no id) do not receive a JSON-RPC response
     if (msg.id === undefined) {
       return null;
     }
@@ -207,6 +373,42 @@ export function createRequestHandler(store) {
           case "antigravity_status":
             payload = store.getStatus();
             break;
+          case "antigravity_list_projects":
+            payload = store.workspace.listProjects(args);
+            break;
+          case "antigravity_list_dir":
+            payload = store.workspace.listDir(args);
+            break;
+          case "antigravity_find_files":
+            payload = store.workspace.findFiles(args);
+            break;
+          case "antigravity_grep_search":
+            payload = store.workspace.grepSearch(args);
+            break;
+          case "antigravity_read_file":
+            payload = store.workspace.readFile(args);
+            break;
+          case "antigravity_write_file":
+            payload = store.workspace.writeFile(args);
+            break;
+          case "antigravity_edit_file":
+            payload = store.workspace.editFile(args);
+            break;
+          case "antigravity_mkdir_or_move":
+            payload = store.workspace.mkdirOrMove(args);
+            break;
+          case "antigravity_run_command":
+            payload = await store.workspace.runCommand(args);
+            break;
+          case "antigravity_list_artifacts":
+            payload = store.listArtifacts(args);
+            break;
+          case "antigravity_read_artifact":
+            payload = store.readArtifact(args);
+            break;
+          case "antigravity_write_artifact":
+            payload = store.writeArtifact(args);
+            break;
           case "antigravity_send_task":
             payload = store.sendTask(args);
             break;
@@ -221,12 +423,6 @@ export function createRequestHandler(store) {
             break;
           case "antigravity_read_context":
             payload = store.readContext(args.key);
-            break;
-          case "antigravity_list_artifacts":
-            payload = store.listArtifacts(args);
-            break;
-          case "antigravity_read_artifact":
-            payload = store.readArtifact(args);
             break;
           default:
             return {
@@ -255,6 +451,8 @@ export function createRequestHandler(store) {
         let data;
         if (uri === "bridge://status") {
           data = store.getStatus();
+        } else if (uri === "bridge://projects") {
+          data = store.workspace.listProjects({});
         } else if (uri === "bridge://tasks/pending") {
           data = store.listTasks({ status: "pending" });
         } else if (uri === "bridge://context/index") {
@@ -311,7 +509,7 @@ function startStdioServer(store) {
   const handleRpc = createRequestHandler(store);
   const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
 
-  rl.on("line", (line) => {
+  rl.on("line", async (line) => {
     const trimmed = line.trim();
     if (!trimmed) return;
     let parsed;
@@ -328,14 +526,17 @@ function startStdioServer(store) {
       return;
     }
 
-    const response = handleRpc(parsed);
+    const response = await handleRpc(parsed);
     if (response !== null) {
       process.stdout.write(JSON.stringify(response) + "\n");
     }
   });
 }
 
-export function startHttpServer(store, { host = "127.0.0.1", port = 8787, authToken = process.env.BRIDGE_AUTH_TOKEN || "" } = {}) {
+export function startHttpServer(
+  store,
+  { host = "127.0.0.1", port = 8787, authToken = process.env.BRIDGE_AUTH_TOKEN || "" } = {}
+) {
   const handleRpc = createRequestHandler(store);
 
   const server = http.createServer((req, res) => {
@@ -354,26 +555,39 @@ export function startHttpServer(store, { host = "127.0.0.1", port = 8787, authTo
     if (req.method === "GET" && url.pathname === "/health") {
       const status = store.getStatus();
       res.writeHead(200, { "Content-Type": "application/json" });
-      res.end(JSON.stringify(status));
+      res.end(JSON.stringify({ ok: status.ok, version: status.version, timestamp: status.timestamp }));
       return;
     }
 
-    if (req.method === "GET" && url.pathname === "/mcp") {
-      res.writeHead(405, { "Content-Type": "application/json", Allow: "POST, OPTIONS" });
-      res.end(JSON.stringify({ error: "Method Not Allowed. Use POST /mcp for JSON-RPC 2.0." }));
+    // Match either /mcp or /mcp/<capability_token>
+    const isExactMcp = url.pathname === "/mcp";
+    const pathToken = url.pathname.startsWith("/mcp/") ? url.pathname.slice("/mcp/".length) : "";
+    const isMcpRoute = isExactMcp || Boolean(pathToken);
+
+    if (!isMcpRoute) {
+      res.writeHead(404, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ error: "Not found. Use POST /mcp or GET /health" }));
       return;
     }
 
     if (authToken) {
       const authHeader = req.headers.authorization || "";
-      if (authHeader !== `Bearer ${authToken}`) {
+      const bearerToken = authHeader.startsWith("Bearer ") ? authHeader.slice("Bearer ".length) : "";
+      const authorized = safeTokenMatch(authToken, bearerToken) || safeTokenMatch(authToken, pathToken);
+      if (!authorized) {
         res.writeHead(401, { "Content-Type": "application/json" });
         res.end(JSON.stringify({ error: "Unauthorized" }));
         return;
       }
     }
 
-    if (req.method === "POST" && url.pathname === "/mcp") {
+    if (req.method === "GET") {
+      res.writeHead(405, { "Content-Type": "application/json", Allow: "POST, OPTIONS" });
+      res.end(JSON.stringify({ error: "Method Not Allowed. Use POST /mcp for JSON-RPC 2.0." }));
+      return;
+    }
+
+    if (req.method === "POST") {
       const chunks = [];
       let total = 0;
 
@@ -388,7 +602,7 @@ export function startHttpServer(store, { host = "127.0.0.1", port = 8787, authTo
         chunks.push(chunk);
       });
 
-      req.on("end", () => {
+      req.on("end", async () => {
         if (res.writableEnded) return;
         let parsed;
         try {
@@ -405,7 +619,7 @@ export function startHttpServer(store, { host = "127.0.0.1", port = 8787, authTo
           return;
         }
 
-        const response = handleRpc(parsed);
+        const response = await handleRpc(parsed);
         if (response === null) {
           res.writeHead(202);
           res.end();
@@ -418,8 +632,8 @@ export function startHttpServer(store, { host = "127.0.0.1", port = 8787, authTo
       return;
     }
 
-    res.writeHead(404, { "Content-Type": "application/json" });
-    res.end(JSON.stringify({ error: "Not found. Use POST /mcp or GET /health" }));
+    res.writeHead(405, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({ error: "Method Not Allowed" }));
   });
 
   return new Promise((resolve, reject) => {
@@ -428,7 +642,6 @@ export function startHttpServer(store, { host = "127.0.0.1", port = 8787, authTo
   });
 }
 
-// CLI entrypoint
 if (import.meta.url === `file://${process.argv[1]}`) {
   const args = process.argv.slice(2);
   const store = new BridgeStore();
@@ -438,13 +651,15 @@ if (import.meta.url === `file://${process.argv[1]}`) {
     const hostIdx = args.indexOf("--host");
     const port = portIdx !== -1 ? Number(args[portIdx + 1]) : Number(process.env.BRIDGE_PORT || 8787);
     const host = hostIdx !== -1 ? args[hostIdx + 1] : process.env.BRIDGE_HOST || "127.0.0.1";
+    const authToken = process.env.BRIDGE_AUTH_TOKEN || "";
 
-    startHttpServer(store, { host, port })
+    startHttpServer(store, { host, port, authToken })
       .then(() => {
-        process.stderr.write(`[antigravity-bridge] HTTP MCP server listening on http://${host}:${port}/mcp\n`);
+        const suffix = authToken ? "/mcp/<secret>" : "/mcp";
+        process.stderr.write(`[antigravity-bridge v2.0] HTTP MCP server listening on http://${host}:${port}${suffix}\n`);
       })
       .catch((err) => {
-        process.stderr.write(`[antigravity-bridge] Failed to start HTTP server: ${err.message}\n`);
+        process.stderr.write(`[antigravity-bridge v2.0] Failed to start HTTP server: ${err.message}\n`);
         process.exit(1);
       });
   } else {

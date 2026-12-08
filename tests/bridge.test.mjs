@@ -12,114 +12,176 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(__dirname, "..");
 
 function makeSandbox() {
-  const base = fs.mkdtempSync(path.join(os.tmpdir(), "ag-bridge-test-"));
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), "ag-bridge-v2-"));
   const bridgeDir = path.join(base, "bridge");
   const brainDir = path.join(base, "brain");
+  const workspaceRoot = path.join(base, "home");
+
+  // Fake brain artifacts
   const convDir = path.join(brainDir, "conv-001");
   fs.mkdirSync(convDir, { recursive: true });
   fs.writeFileSync(path.join(convDir, "plan.md"), "# Implementation Plan\nAll systems go.\n");
   fs.writeFileSync(path.join(convDir, ".env"), "SECRET=do-not-expose\n");
   fs.writeFileSync(path.join(convDir, "auth.json"), '{"token":"secret"}\n');
   fs.writeFileSync(path.join(convDir, "large.md"), "A".repeat(20000) + "MIDDLE" + "Z".repeat(20000));
-  return { base, bridgeDir, brainDir, convDir };
+
+  // Fake workspace projects & protected folders
+  const projDir = path.join(workspaceRoot, "Downloads", "soberano");
+  fs.mkdirSync(path.join(projDir, ".git"), { recursive: true });
+  fs.writeFileSync(path.join(projDir, ".git", "HEAD"), "ref: refs/heads/main\n");
+  fs.writeFileSync(
+    path.join(projDir, ".git", "config"),
+    '[remote "origin"]\n\turl = https://github.com/Danielssucre/moliendo-oro-soberano.git\n'
+  );
+  fs.mkdirSync(path.join(projDir, "src"), { recursive: true });
+  fs.writeFileSync(path.join(projDir, "src", "engine.py"), "def compute_gold_alpha():\n    return 42\n");
+  fs.writeFileSync(path.join(projDir, ".env"), "API_KEY=top-secret\n");
+
+  const sshDir = path.join(workspaceRoot, ".ssh");
+  fs.mkdirSync(sshDir, { recursive: true });
+  fs.writeFileSync(path.join(sshDir, "id_rsa"), "PRIVATE KEY");
+
+  return { base, bridgeDir, brainDir, workspaceRoot, convDir, projDir };
 }
 
-test("1. Plugin manifests (.claude-plugin/plugin.json, marketplace.json, .mcp.json) are valid JSON and aligned", () => {
+test("1. Plugin manifests v2.0.0 (.claude-plugin/plugin.json, marketplace.json, .mcp.json) are valid and aligned", () => {
   const pluginJson = JSON.parse(fs.readFileSync(path.join(ROOT, ".claude-plugin", "plugin.json"), "utf8"));
   const marketplaceJson = JSON.parse(fs.readFileSync(path.join(ROOT, ".claude-plugin", "marketplace.json"), "utf8"));
   const mcpJson = JSON.parse(fs.readFileSync(path.join(ROOT, ".mcp.json"), "utf8"));
 
   assert.equal(pluginJson.name, "antigravity-bridge");
-  assert.equal(marketplaceJson.plugins[0].name, "antigravity-bridge");
+  assert.equal(pluginJson.version, "2.0.0");
+  assert.equal(marketplaceJson.plugins[0].version, "2.0.0");
   assert.ok(mcpJson.mcpServers["antigravity-bridge"]);
-  assert.equal(mcpJson.mcpServers["antigravity-bridge"].command, "node");
 });
 
-test("2. BridgeStore CRUD: send, list, complete task, and shared context", () => {
-  const { base, bridgeDir, brainDir } = makeSandbox();
+test("2. WorkspaceOps v2.0: project discovery, listDir, findFiles, grepSearch, read/write/edit/move, and runCommand", async () => {
+  const { base, bridgeDir, brainDir, workspaceRoot, projDir } = makeSandbox();
   try {
-    const store = new BridgeStore({ bridgeDir, brainDir });
-    const created = store.sendTask({
-      title: "Implement auth middleware",
-      prompt: "Add JWT validation and unit tests",
-      sender: "claude",
-      recipient: "antigravity",
-      priority: "high",
-      workspace: "/tmp/demo",
-      files: ["src/auth.mjs"],
+    const store = new BridgeStore({ bridgeDir, brainDir, workspaceRoot });
+
+    // Discover 'soberano'
+    const projects = store.workspace.listProjects({ query: "soberano" });
+    assert.equal(projects.count, 1);
+    assert.equal(projects.projects[0].name, "soberano");
+    assert.equal(projects.projects[0].git_branch, "main");
+    assert.match(projects.projects[0].git_remote, /moliendo-oro-soberano/);
+
+    // listDir hides .ssh and .env
+    const rootListing = store.workspace.listDir({ path: workspaceRoot, show_hidden: true });
+    assert.ok(!rootListing.entries.some((e) => e.name === ".ssh"));
+
+    // findFiles & grepSearch
+    const found = store.workspace.findFiles({ directory: workspaceRoot, pattern: "*.py" });
+    assert.equal(found.count, 1);
+    assert.match(found.matches[0].path, /engine\.py$/);
+
+    const grepped = store.workspace.grepSearch({ search_path: projDir, query: "compute_gold_alpha" });
+    assert.equal(grepped.count, 1);
+    assert.equal(grepped.matches[0].line, 1);
+
+    // writeFile -> readFile -> editFile -> mkdirOrMove
+    const newFile = path.join(projDir, "src", "utils.js");
+    const written = store.workspace.writeFile({
+      path: newFile,
+      content: "export function greet(name) {\n  return `Hola ${name}`;\n}\n",
     });
+    assert.equal(written.action, "created");
 
-    assert.equal(created.status, "pending");
-    assert.equal(created.recipient, "antigravity");
-
-    const pending = store.listTasks({ status: "pending", recipient: "antigravity" });
-    assert.equal(pending.length, 1);
-    assert.equal(pending[0].id, created.id);
-
-    const done = store.completeTask({
-      task_id: created.id,
-      status: "completed",
-      summary: "Implemented and verified",
-      modified_files: ["src/auth.mjs"],
-      verification: "npm test -> 12/12 passed",
-      completed_by: "antigravity",
+    const edited = store.workspace.editFile({
+      path: newFile,
+      target_content: "return `Hola ${name}`;",
+      replacement_content: "return `Hola Soberano ${name}`;",
     });
-    assert.equal(done.status, "completed");
-    assert.equal(done.result.completed_by, "antigravity");
+    assert.equal(edited.replacements, 1);
 
-    store.shareContext({
-      key: "arch-v1",
-      content: "## Architecture\nZero-dependency MCP bridge.",
-      author: "claude",
-      tags: ["architecture"],
+    const readBack = store.workspace.readFile({ path: newFile, start_line: 1, end_line: 3 });
+    assert.match(readBack.content, /2:   return `Hola Soberano \$\{name\}`;/);
+
+    const movedFile = path.join(projDir, "src", "helpers", "utils.js");
+    const moved = store.workspace.mkdirOrMove({ action: "move", path: newFile, dest_path: movedFile });
+    assert.equal(moved.ok, true);
+    assert.ok(fs.existsSync(movedFile));
+
+    // runCommand
+    const cmdRes = await store.workspace.runCommand({
+      command: "node -e \"console.log('antigravity-v2-ok')\"",
+      cwd: projDir,
     });
-    const ctx = store.readContext("arch-v1");
-    assert.match(ctx.content, /Zero-dependency MCP bridge/);
+    assert.equal(cmdRes.ok, true);
+    assert.equal(cmdRes.exit_code, 0);
+    assert.match(cmdRes.stdout, /antigravity-v2-ok/);
+
+    // writeArtifact + readArtifact roundtrip
+    const art = store.writeArtifact({
+      conversation_id: "claude-shared",
+      filename: "audit_v2.md",
+      content: "# Audit from Claude\nVerified.",
+    });
+    assert.equal(art.ok, true);
+    const readArt = store.readArtifact({ artifact_path: "claude-shared/audit_v2.md" });
+    assert.match(readArt.content, /Audit from Claude/);
   } finally {
     fs.rmSync(base, { recursive: true, force: true });
   }
 });
 
-test("3. Nemesis Security: blocks path traversal, symlink escape, and secret files; enforces Head & Tail Guard", () => {
-  const { base, bridgeDir, brainDir, convDir } = makeSandbox();
-  const outsideFile = path.join(base, "outside.md");
+test("3. Nemesis Security v2.0: blocks workspace escape, .ssh, .env, symlinks, and dangerous shell commands", () => {
+  const { base, bridgeDir, brainDir, workspaceRoot, convDir, projDir } = makeSandbox();
+  const outsideFile = path.join(base, "outside.txt");
   fs.writeFileSync(outsideFile, "OUTSIDE SECRET");
+  fs.symlinkSync(outsideFile, path.join(projDir, "escape_link.txt"));
   fs.symlinkSync(outsideFile, path.join(convDir, "escape.md"));
 
   try {
-    const store = new BridgeStore({ bridgeDir, brainDir });
+    const store = new BridgeStore({ bridgeDir, brainDir, workspaceRoot });
 
-    const artifacts = store.listArtifacts({ limit: 20 });
-    const names = artifacts.map((a) => a.filename);
-    assert.ok(names.includes("plan.md"));
-    assert.ok(!names.includes(".env"), ".env must never be listed");
-    assert.ok(!names.includes("auth.json"), "auth.json must never be listed");
-    assert.ok(!names.includes("escape.md"), "escaped symlink must never be listed");
+    // Workspace firewall tests
+    assert.throws(() => store.workspace.readFile({ path: outsideFile }), /escapes workspace root/i);
+    assert.throws(() => store.workspace.readFile({ path: path.join(workspaceRoot, ".ssh", "id_rsa") }), /protected/i);
+    assert.throws(() => store.workspace.readFile({ path: path.join(projDir, ".env") }), /protected/i);
+    assert.throws(() => store.workspace.readFile({ path: path.join(projDir, "escape_link.txt") }), /symlink escapes/i);
+    assert.throws(
+      () => store.workspace.writeFile({ path: path.join(projDir, ".env.production"), content: "X=1" }),
+      /protected/i
+    );
 
-    assert.throws(() => store.readArtifact({ artifact_path: "../outside.md" }), /forbidden|denied/i);
-    assert.throws(() => store.readArtifact({ artifact_path: "/etc/passwd" }), /forbidden|denied/i);
+    // Command firewall tests
+    assert.throws(() => store.workspace.runCommand({ command: "rm -rf ~", cwd: projDir }), /blocked by safety firewall/i);
+    assert.throws(
+      () => store.workspace.runCommand({ command: "security find-generic-password -ga github.com", cwd: projDir }),
+      /blocked by safety firewall/i
+    );
+    assert.throws(
+      () => store.workspace.runCommand({ command: "cat ~/.ssh/id_rsa", cwd: projDir }),
+      /blocked by safety firewall/i
+    );
+
+    // Brain artifact firewall + Head & Tail Guard
     assert.throws(() => store.readArtifact({ artifact_path: "conv-001/.env" }), /blocked|denied/i);
-    assert.throws(() => store.readArtifact({ artifact_path: "conv-001/auth.json" }), /blocked|denied/i);
     assert.throws(() => store.readArtifact({ artifact_path: "conv-001/escape.md" }), /symlink|escapes/i);
+    assert.throws(
+      () => store.writeArtifact({ conversation_id: "claude-shared", filename: ".env", content: "bad" }),
+      /blocked/i
+    );
 
     const large = store.readArtifact({ artifact_path: "conv-001/large.md", max_bytes: 4096 });
     assert.equal(large.truncated, true);
     assert.match(large.content, /HEAD & TAIL GUARD/);
-    assert.ok(large.content.startsWith("AAAA"));
-    assert.ok(large.content.endsWith("ZZZZ"));
   } finally {
     fs.rmSync(base, { recursive: true, force: true });
   }
 });
 
-test("4. MCP Server over stdio: initialize, tools/list, tools/call, resources/read", async () => {
-  const { base, bridgeDir, brainDir } = makeSandbox();
+test("4. MCP Server v2.0 over stdio: exposes 18 tools, 4 resources, async command execution, zero stderr noise", async () => {
+  const { base, bridgeDir, brainDir, workspaceRoot } = makeSandbox();
   try {
     const child = spawn(process.execPath, [path.join(ROOT, "mcp-server", "server.mjs")], {
       env: {
         ...process.env,
         ANTIGRAVITY_BRIDGE_DIR: bridgeDir,
         ANTIGRAVITY_BRAIN_DIR: brainDir,
+        ANTIGRAVITY_WORKSPACE_ROOT: workspaceRoot,
       },
       stdio: ["pipe", "pipe", "pipe"],
     });
@@ -145,69 +207,77 @@ test("4. MCP Server over stdio: initialize, tools/list, tools/call, resources/re
     send({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2024-11-05" } });
     send({ jsonrpc: "2.0", method: "notifications/initialized" });
     send({ jsonrpc: "2.0", id: 2, method: "tools/list" });
-    send({ jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "antigravity_status", arguments: {} } });
     send({
       jsonrpc: "2.0",
-      id: 4,
+      id: 3,
       method: "tools/call",
-      params: { name: "antigravity_read_artifact", arguments: { artifact_path: "conv-001/plan.md" } },
+      params: { name: "antigravity_list_projects", arguments: { query: "soberano" } },
     });
-    send({ jsonrpc: "2.0", id: 5, method: "resources/read", params: { uri: "bridge://status" } });
+    send({ jsonrpc: "2.0", id: 4, method: "resources/list" });
     child.stdin.end();
 
     await new Promise((resolve) => child.on("close", resolve));
 
     assert.equal(stderrData, "", "stdio mode must produce zero stderr noise");
-    assert.equal(responses.length, 5);
-    assert.equal(responses[0].result.serverInfo.name, "antigravity-bridge");
-    assert.equal(responses[1].result.tools.length, 8);
+    assert.equal(responses.length, 4);
+    assert.equal(responses[0].result.serverInfo.version, "2.0.0");
+    assert.equal(responses[1].result.tools.length, 18);
 
-    const statusPayload = JSON.parse(responses[2].result.content[0].text);
-    assert.equal(statusPayload.ok, true);
-    assert.equal(statusPayload.antigravity_brain_detected, true);
-
-    const artifactPayload = JSON.parse(responses[3].result.content[0].text);
-    assert.match(artifactPayload.content, /Implementation Plan/);
-
-    const resourcePayload = JSON.parse(responses[4].result.contents[0].text);
-    assert.equal(resourcePayload.ok, true);
+    const projPayload = JSON.parse(responses[2].result.content[0].text);
+    assert.equal(projPayload.count, 1);
+    assert.equal(projPayload.projects[0].name, "soberano");
+    assert.equal(responses[3].result.resources.length, 4);
   } finally {
     fs.rmSync(base, { recursive: true, force: true });
   }
 });
 
-test("5. MCP Server over HTTP (--http): enforces Bearer auth and responds to /health and POST /mcp", async () => {
-  const { base, bridgeDir, brainDir } = makeSandbox();
-  const store = new BridgeStore({ bridgeDir, brainDir });
-  const server = await startHttpServer(store, { host: "127.0.0.1", port: 0, authToken: "secret-test-token" });
+test("5. MCP Server v2.0 over HTTP: supports BOTH Bearer header AND /mcp/<capability_token> URL auth", async () => {
+  const { base, bridgeDir, brainDir, workspaceRoot } = makeSandbox();
+  const store = new BridgeStore({ bridgeDir, brainDir, workspaceRoot });
+  const secret = "cap_256bit_secret_token_for_claude_web";
+  const server = await startHttpServer(store, { host: "127.0.0.1", port: 0, authToken: secret });
 
   try {
     const { port } = server.address();
     const baseUrl = `http://127.0.0.1:${port}`;
 
-    const healthRes = await fetch(`${baseUrl}/health`);
-    assert.equal(healthRes.status, 200);
-    const health = await healthRes.json();
-    assert.equal(health.ok, true);
-
-    const unauthRes = await fetch(`${baseUrl}/mcp`, {
+    // Unauthenticated POST /mcp must return 401
+    const unauth = await fetch(`${baseUrl}/mcp`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "ping" }),
     });
-    assert.equal(unauthRes.status, 401);
+    assert.equal(unauth.status, 401);
 
-    const authRes = await fetch(`${baseUrl}/mcp`, {
+    // Wrong capability URL must return 401
+    const wrongCap = await fetch(`${baseUrl}/mcp/wrong-secret`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "ping" }),
+    });
+    assert.equal(wrongCap.status, 401);
+
+    // Capability URL /mcp/<secret> succeeds without extra headers!
+    const capRes = await fetch(`${baseUrl}/mcp/${secret}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 3, method: "tools/list" }),
+    });
+    assert.equal(capRes.status, 200);
+    const capBody = await capRes.json();
+    assert.equal(capBody.result.tools.length, 18);
+
+    // Bearer header on /mcp also succeeds!
+    const bearerRes = await fetch(`${baseUrl}/mcp`, {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
-        Authorization: "Bearer secret-test-token",
+        Authorization: `Bearer ${secret}`,
       },
-      body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list" }),
+      body: JSON.stringify({ jsonrpc: "2.0", id: 4, method: "ping" }),
     });
-    assert.equal(authRes.status, 200);
-    const body = await authRes.json();
-    assert.equal(body.result.tools.length, 8);
+    assert.equal(bearerRes.status, 200);
   } finally {
     server.close();
     fs.rmSync(base, { recursive: true, force: true });

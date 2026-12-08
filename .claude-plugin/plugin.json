@@ -1,7 +1,7 @@
 {
   "name": "antigravity-bridge",
-  "version": "1.0.0",
-  "description": "Connect Claude with Antigravity via a zero-dependency local/HTTP MCP bridge: delegate tasks, share architectural context, and inspect Antigravity artifacts.",
+  "version": "2.0.0",
+  "description": "Run Claude as if inside Antigravity: 18 zero-dependency MCP tools to discover projects, search code, read/create/edit files, run git/shell commands, R/W Antigravity artifacts, and sync tasks.",
   "author": {
     "name": "Daniel Suarez Sucre",
     "url": "https://github.com/Danielssucre"

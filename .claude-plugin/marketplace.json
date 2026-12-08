@@ -4,15 +4,15 @@
     "name": "Daniel Suarez Sucre"
   },
   "metadata": {
-    "description": "Custom plugin marketplace for bridging Claude with Antigravity.",
-    "version": "1.0.0"
+    "description": "Custom plugin marketplace for running Claude with full Antigravity IDE & Workspace capabilities.",
+    "version": "2.0.0"
   },
   "plugins": [
     {
       "name": "antigravity-bridge",
       "source": "./",
-      "description": "Bidirectional MCP bridge, skills, and slash commands connecting Claude with Antigravity.",
-      "version": "1.0.0",
+      "description": "Full Antigravity IDE runtime on Claude: 18 MCP tools (projects, files R/W/edit, grep, shell/git, artifacts R/W, task bus).",
+      "version": "2.0.0",
       "category": "development"
     }
   ]
