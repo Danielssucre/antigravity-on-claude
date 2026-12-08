@@ -5,9 +5,9 @@ description: Operate directly on the user's computer as if running inside Antigr
 
 # Antigravity Bridge v2.0 — Full IDE & Workspace Runtime Skill
 
-Use these 18 MCP tools to work directly on the user's local projects and files without asking them to copy-paste code.
+Use these 20 MCP tools to work directly on the user's local projects and files without asking them to copy-paste code.
 
-## Toolset Overview (18 Tools)
+## Toolset Overview (20 Tools)
 
 ### 1. Project & Code Discovery
 - `antigravity_list_projects(query?, max_depth?, limit?)` — **Call this FIRST** whenever the user asks what projects they have or names a project (e.g., `"soberano"`).
@@ -27,6 +27,11 @@ Use these 18 MCP tools to work directly on the user's local projects and files w
 ### 4. Antigravity Brain & Multi-Agent Bus
 - `antigravity_list_artifacts`, `antigravity_read_artifact`, `antigravity_write_artifact` — Read and author plans/reports directly in `~/.gemini/antigravity/brain/`.
 - `antigravity_status`, `antigravity_send_task`, `antigravity_list_tasks`, `antigravity_complete_task`, `antigravity_share_context`, `antigravity_read_context` — Coordinate long-running work with Antigravity.
+
+### 5. Symbiosis: quota-aware delegation (2 tools)
+- `antigravity_quota()` — Real Antigravity quota (weekly + 5-hour, Gemini and Claude/GPT pools) and a preview of what would be delegated per complexity. **Call before delegating.**
+- `antigravity_dispatch(title, prompt, complexity?, cwd?, mode?, model?, force?, wait?, timeout_s?, max_digest_chars?, add_dirs?)` — Run an Antigravity agent (`agy -p`) with model routing by quota. Returns a short digest; the full output is stored on disk (`output_path`). May answer `keep_local` or `defer` instead of spending scarce tokens.
+- Delegate volume/low-judgment work (`bulk`/`standard`); keep decisions, ambiguity, security and final review in Claude. Never spend a model on what a command can do. Each agent call has ~25K tokens of fixed overhead: batch small tasks. Full protocol: `/ag-simbiosis`.
 
 ## Golden Rules
 1. Always locate the project first via `antigravity_list_projects` or `antigravity_find_files`.

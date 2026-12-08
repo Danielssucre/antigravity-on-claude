@@ -3,6 +3,7 @@ import http from "node:http";
 import crypto from "node:crypto";
 import readline from "node:readline";
 import { BridgeStore } from "./bridge-store.mjs";
+import { dispatchTask, getQuota } from "./dispatch.mjs";
 
 const SERVER_INFO = {
   name: "antigravity-bridge",
@@ -287,6 +288,58 @@ const TOOLS = [
       additionalProperties: false,
     },
   },
+  {
+    name: "antigravity_quota",
+    description:
+      "Read the real Antigravity quota (via `agy usage`: Gemini and Claude/GPT pools, weekly and 5-hour windows) and preview, for each complexity level (bulk/standard/hard), whether delegating is advisable and with which model. Call this BEFORE delegating to save both Claude and Antigravity tokens.",
+    inputSchema: {
+      type: "object",
+      properties: {},
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "antigravity_dispatch",
+    description:
+      "Delegate a task to an Antigravity agent (`agy -p`) with quota-aware model routing. Checks quota first and may refuse (keep_local/defer) to protect scarce tokens. Creates a task in the bus, stores the full output on disk and returns only a short digest. Use for high-volume/low-judgment work (repo exploration, drafts, boilerplate); keep decisions and final review in Claude. Each call has ~25K tokens of agent overhead, so batch small tasks together.",
+    inputSchema: {
+      type: "object",
+      required: ["title", "prompt"],
+      properties: {
+        title: { type: "string", description: "Short task title (max 200 chars)." },
+        prompt: {
+          type: "string",
+          description: "Self-contained instructions with acceptance criteria. Pass file paths, not file contents.",
+        },
+        complexity: {
+          type: "string",
+          enum: ["bulk", "standard", "hard"],
+          default: "standard",
+          description: "bulk = volume/low judgment (cheap model); standard = normal; hard = high-stakes, strongest model.",
+        },
+        cwd: { type: "string", description: "Project directory for the agent (default '~').", default: "~" },
+        mode: {
+          type: "string",
+          enum: ["plan", "accept-edits"],
+          default: "plan",
+          description: "plan = read-only analysis (default). accept-edits lets the agent edit files. 'auto' is not allowed.",
+        },
+        model: { type: "string", description: "Optional explicit model id (see `agy models`); overrides routing." },
+        force: { type: "boolean", default: false, description: "Bypass quota-pressure policy (not an exhausted pool)." },
+        wait: { type: "boolean", default: true, description: "false = return immediately with task_id; poll antigravity_list_tasks." },
+        timeout_s: { type: "integer", minimum: 10, maximum: 900, default: 240 },
+        max_digest_chars: { type: "integer", minimum: 500, maximum: 20000, default: 4000 },
+        add_dirs: { type: "array", items: { type: "string" }, description: "Extra directories the agent may access." },
+        allow_commands: {
+          type: "array",
+          items: { type: "string" },
+          description:
+            "Extra shell command NAMES the headless agent may run (e.g. ['node','git']). Defaults to read-only: ls, wc, grep, head, tail. Headless agy cannot ask for permission: anything not allowed is auto-denied and the agent returns an empty response (reported as EMPTY_RESPONSE with denied_actions). Dangerous commands (rm, sudo, curl, sh...) are rejected.",
+        },
+      },
+      additionalProperties: false,
+    },
+  },
 ];
 
 const RESOURCES = [
@@ -423,6 +476,12 @@ export function createRequestHandler(store) {
             break;
           case "antigravity_read_context":
             payload = store.readContext(args.key);
+            break;
+          case "antigravity_quota":
+            payload = await getQuota();
+            break;
+          case "antigravity_dispatch":
+            payload = await dispatchTask(store, args);
             break;
           default:
             return {

@@ -17,7 +17,7 @@
     "start": "node mcp-server/server.mjs",
     "start:http": "node mcp-server/server.mjs --http",
     "cli": "node scripts/antigravity-cli.mjs",
-    "test": "node --test tests/bridge.test.mjs"
+    "test": "node --test tests/*.test.mjs"
   },
   "engines": {
     "node": ">=18.0.0"
