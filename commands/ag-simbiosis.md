@@ -5,6 +5,9 @@ argument-hint: <objective to accomplish>
 
 Apply the **simbiosis** protocol to the objective in `$ARGUMENTS`. Claude is the brain (plan, decisions, review); Antigravity agents are the hands (volume, mechanical work). Goal: best quality with balanced token use on BOTH plans.
 
+## Routing: Claude decides, never ask the user which worker to use
+For every task classify `sensitivity` (`private` by default; `public` ONLY for clearly non-sensitive material such as public repo code; personal, medical, financial, credentials, client or proprietary material is always `private`; if unsure, `private`) and `complexity` (bulk / standard / hard). Then call `antigravity_dispatch` with `worker: "auto"`: `private` goes to Antigravity only; `public` bulk/standard goes to a free Hermes model first and escalates to Antigravity if it fails; `hard` goes to Antigravity. Full policy: the "Decision policy" section of the antigravity-bridge skill.
+
 ## 0. Check quota first
 Call `antigravity_quota`. Read `decision_preview` and the weekly percentages. If a pool is tight or critical, delegate less and say so.
 

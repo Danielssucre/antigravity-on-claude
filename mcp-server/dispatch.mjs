@@ -1,11 +1,12 @@
 // Despacho de tareas a agentes de Antigravity (CLI `agy`) con control de cuota.
 // Flujo: leer cuota -> decidir (router) -> crear tarea en el bus -> lanzar agy -p
 //        -> guardar salida completa en disco -> devolver solo un digest corto.
-import { spawn } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { COMPLEXITIES, decide, parseUsage, routesFromEnv } from "./router.mjs";
+import { COMPLEXITIES, SENSITIVITIES, decide, parseUsage, planAttempts, routesFromEnv } from "./router.mjs";
+import { DEFAULT_HERMES_TOOLSETS, hermesConfigFromEnv, runHermes, validateHermesArgs, wrapPromptHermes } from "./hermes.mjs";
+import { runProcess } from "./proc.mjs";
 
 // "auto" queda fuera a proposito: dispatch nunca da permisos totales al agente.
 const ALLOWED_MODES = new Set(["plan", "accept-edits"]);
@@ -14,7 +15,6 @@ const MAX_PROMPT_CHARS = 100_000;
 const DEFAULT_TIMEOUT_S = 240;
 const MAX_TIMEOUT_S = 900;
 const DEFAULT_DIGEST_CHARS = 4000;
-const MAX_PROCESS_OUTPUT = 2 * 1024 * 1024;
 
 // agy en modo headless NO puede pedir permisos: lo que no este permitido se auto-deniega y el
 // agente termina con respuesta vacia. Por eso se pasa una lista minima de comandos de solo lectura
@@ -57,40 +57,6 @@ export function resolveAgyBin(env = process.env) {
   return "agy";
 }
 
-function runProcess(bin, args, { cwd, timeoutMs, env = process.env }) {
-  return new Promise((resolve) => {
-    let child;
-    try {
-      child = spawn(bin, args, { cwd, env, stdio: ["ignore", "pipe", "pipe"] });
-    } catch (err) {
-      resolve({ code: -1, out: "", err: err.message, timedOut: false });
-      return;
-    }
-    let out = "";
-    let err = "";
-    let timedOut = false;
-    child.stdout.on("data", (d) => {
-      if (out.length < MAX_PROCESS_OUTPUT) out += d.toString("utf8");
-    });
-    child.stderr.on("data", (d) => {
-      if (err.length < MAX_PROCESS_OUTPUT) err += d.toString("utf8");
-    });
-    const timer = setTimeout(() => {
-      timedOut = true;
-      child.kill("SIGTERM");
-      setTimeout(() => child.kill("SIGKILL"), 3000).unref();
-    }, timeoutMs);
-    child.on("error", (e) => {
-      clearTimeout(timer);
-      resolve({ code: -1, out, err: e.message, timedOut });
-    });
-    child.on("close", (code) => {
-      clearTimeout(timer);
-      resolve({ code, out, err, timedOut });
-    });
-  });
-}
-
 /** Lee y parsea `agy usage`. Nunca lanza: si falla devuelve ok:false y usage vacio. */
 export async function readUsage({ bin = resolveAgyBin(), timeoutMs = 25_000 } = {}) {
   const res = await runProcess(bin, ["usage"], { cwd: os.homedir(), timeoutMs });
@@ -114,7 +80,20 @@ export async function getQuota(deps = {}) {
     const d = decide({ usage: u.usage, complexity: c, routes });
     preview[c] = { action: d.action, model: d.model || null, reason: d.reason };
   }
-  return { ok: u.ok, error: u.error, usage: u.usage, decision_preview: preview, read_at: new Date().toISOString() };
+  // Quien trabajaria segun la politica (sin mirar cuota): orden de intentos por sensibilidad y complejidad.
+  const workerPolicy = {};
+  for (const s of SENSITIVITIES) {
+    workerPolicy[s] = {};
+    for (const c of COMPLEXITIES) workerPolicy[s][c] = planAttempts({ sensitivity: s, complexity: c });
+  }
+  return {
+    ok: u.ok,
+    error: u.error,
+    usage: u.usage,
+    decision_preview: preview,
+    worker_policy: workerPolicy,
+    read_at: new Date().toISOString(),
+  };
 }
 
 // Mensaje que se antepone al formato de respuesta. Evita dos fallos medidos en pruebas reales:
@@ -299,8 +278,25 @@ function makeDigest(text, maxChars, outputPath) {
   return `${clean.slice(0, maxChars)}\n\n[digest truncado a ${maxChars} caracteres; salida completa en ${outputPath}]`;
 }
 
+function trailEntry(worker, model, res) {
+  return {
+    worker,
+    model,
+    ok: Boolean(res.ok),
+    status: res.status,
+    tokens: res.usage ? res.usage.total_tokens ?? null : null,
+    seconds: res.duration_seconds ?? null,
+    error: res.ok ? null : String(res.error || "").slice(0, 300),
+  };
+}
+
 /**
- * Orquesta una delegacion completa. `deps` permite inyectar readUsage/runAgy en tests.
+ * Orquesta una delegacion completa. `deps` permite inyectar readUsage/runAgy/runHermes en tests.
+ *
+ * Quien trabaja lo decide planAttempts() (router.mjs) segun `worker`, `sensitivity` y `complexity`:
+ *  - sensitivity "private" (por defecto) => solo Antigravity;
+ *  - sensitivity "public" => Hermes gratis primero (bulk/standard) y, si falla, escalada a Antigravity.
+ * El intento en Antigravity siempre pasa por el control de cuota (decide()).
  */
 export async function dispatchTask(store, args = {}, deps = {}) {
   const {
@@ -316,6 +312,11 @@ export async function dispatchTask(store, args = {}, deps = {}) {
     max_digest_chars = DEFAULT_DIGEST_CHARS,
     add_dirs = [],
     allow_commands = [],
+    worker = "auto",
+    sensitivity = "private",
+    escalate = true,
+    hermes_model,
+    hermes_toolsets,
   } = args;
 
   if (!title || typeof title !== "string" || !title.trim()) throw new Error("title is required");
@@ -328,6 +329,9 @@ export async function dispatchTask(store, args = {}, deps = {}) {
   if (model !== undefined && !MODEL_RE.test(String(model))) throw new Error("invalid model id");
   if (!Array.isArray(add_dirs)) throw new Error("add_dirs must be an array");
   buildAllowList(allow_commands); // valida antes de crear la tarea o gastar cuota
+  validateHermesArgs({ model: hermes_model, toolsets: hermes_toolsets });
+  // Lanza si worker/sensitivity no son validos o si se pide Hermes con datos privados.
+  const attempts = planAttempts({ worker, sensitivity, complexity, escalate: escalate !== false });
 
   // Todas las rutas pasan por el mismo firewall que el resto de herramientas.
   const cwdReal = store.workspace.resolveSafePath(cwd);
@@ -336,17 +340,36 @@ export async function dispatchTask(store, args = {}, deps = {}) {
 
   const timeoutS = Math.max(10, Math.min(Number(timeout_s) || DEFAULT_TIMEOUT_S, MAX_TIMEOUT_S));
   const digestChars = Math.max(500, Math.min(Number(max_digest_chars) || DEFAULT_DIGEST_CHARS, 20_000));
+  const words = Math.round(digestChars / 6);
 
-  const read = deps.readUsage || readUsage;
-  const run = deps.runAgy || runAgy;
+  const readUsageFn = deps.readUsage || readUsage;
+  const runAgyFn = deps.runAgy || runAgy;
+  const runHermesFn = deps.runHermes || runHermes;
 
-  const u = await read();
-  const decision = decide({ usage: u.usage, complexity, force, routes: routesFromEnv(), model });
+  let usageCache = null;
+  const decideAgy = async () => {
+    if (!usageCache) usageCache = await readUsageFn();
+    return {
+      u: usageCache,
+      decision: decide({ usage: usageCache.usage, complexity, force, routes: routesFromEnv(), model }),
+    };
+  };
 
-  if (decision.action !== "delegate") {
-    store.appendEvent("dispatch_skipped", { title: title.slice(0, 200), complexity, action: decision.action, reason: decision.reason });
-    return { dispatched: false, decision, usage_ok: u.ok, usage_error: u.error };
+  // Si el primer intento es Antigravity y la cuota no permite delegar, no se crea tarea: se informa al instante.
+  let firstDecision = null;
+  if (attempts[0] === "antigravity") {
+    const { u, decision } = await decideAgy();
+    if (decision.action !== "delegate") {
+      store.appendEvent("dispatch_skipped", { title: title.slice(0, 200), complexity, action: decision.action, reason: decision.reason });
+      return { dispatched: false, decision, plan: attempts, usage_ok: u.ok, usage_error: u.error };
+    }
+    firstDecision = decision;
   }
+
+  const hermesCfg = hermesConfigFromEnv();
+  const hModel = hermes_model || hermesCfg.model;
+  const hToolsets = hermes_toolsets || DEFAULT_HERMES_TOOLSETS;
+  const firstLabel = attempts[0] === "hermes" ? hModel : firstDecision.model;
 
   const task = store.sendTask({
     title,
@@ -355,67 +378,124 @@ export async function dispatchTask(store, args = {}, deps = {}) {
     recipient: "antigravity",
     priority: complexity === "hard" ? "high" : "normal",
     workspace: cwdReal,
-    metadata: { via: "dispatch", complexity, model: decision.model, mode },
+    metadata: { via: "dispatch", complexity, worker: attempts[0], model: firstLabel, mode, sensitivity, plan: attempts },
   });
   store.completeTask({ task_id: task.id, status: "in_progress", summary: "", completed_by: "claude" });
-  store.appendEvent("dispatch_started", { id: task.id, model: decision.model, complexity, mode });
+  store.appendEvent("dispatch_started", { id: task.id, worker: attempts[0], model: firstLabel, complexity, mode, sensitivity, plan: attempts });
 
   const execute = async () => {
+    const trail = [];
+    let winner = null;
+    let lastAgy = null;
+    let lastHermes = null;
     try {
-      const wrapped = wrapPrompt(prompt, Math.round(digestChars / 6), buildAllowList(allow_commands));
-      const res = await run({
-        prompt: wrapped,
-        model: decision.model,
-        cwd: cwdReal,
-        mode,
-        timeoutS,
-        addDirs: addDirsReal,
-        allowCommands: allow_commands,
-      });
+      for (const w of attempts) {
+        if (w === "hermes") {
+          const res = await runHermesFn({
+            prompt: wrapPromptHermes(prompt, words, mode),
+            model: hModel,
+            provider: hermesCfg.provider,
+            cwd: cwdReal,
+            mode,
+            timeoutS,
+            toolsets: hToolsets,
+          });
+          lastHermes = res;
+          trail.push(trailEntry("hermes", hModel, res));
+          if (res.ok) {
+            winner = { worker: "hermes", model: hModel, res };
+            break;
+          }
+          continue;
+        }
+
+        let decision = trail.length === 0 ? firstDecision : null;
+        if (!decision) {
+          ({ decision } = await decideAgy());
+          if (decision.action !== "delegate") {
+            trail.push({ worker: "antigravity", skipped: true, action: decision.action, reason: decision.reason });
+            continue;
+          }
+        }
+        const res = await runAgyFn({
+          prompt: wrapPrompt(prompt, words, buildAllowList(allow_commands)),
+          model: decision.model,
+          cwd: cwdReal,
+          mode,
+          timeoutS,
+          addDirs: addDirsReal,
+          allowCommands: allow_commands,
+        });
+        lastAgy = res;
+        trail.push(trailEntry("antigravity", decision.model, res));
+        if (res.ok) {
+          winner = { worker: "antigravity", model: decision.model, res };
+          break;
+        }
+      }
+
+      const ok = Boolean(winner);
+      const shown = winner ? winner.res : lastAgy || lastHermes;
 
       const outDir = path.join(store.bridgeDir, "outputs");
       fs.mkdirSync(outDir, { recursive: true, mode: 0o700 });
       const outputPath = path.join(outDir, `${task.id}.md`);
-      fs.writeFileSync(outputPath, res.response || res.error || "", { encoding: "utf8", mode: 0o600 });
+      const failureText = trail
+        .map((t, i) => {
+          const who = `${i + 1}. ${t.worker}${t.model ? ` (${t.model})` : ""}`;
+          return t.skipped ? `${who}: no se delego (${t.action}): ${t.reason}` : `${who}: ${t.status}${t.error ? ` - ${t.error}` : ""}`;
+        })
+        .join("\n");
+      fs.writeFileSync(outputPath, ok ? winner.res.response : failureText, { encoding: "utf8", mode: 0o600 });
 
-      const digest = res.ok ? makeDigest(res.response, digestChars, outputPath) : `FALLO (${res.status}): ${res.error || "sin detalle"}`;
+      const digest = ok ? makeDigest(winner.res.response, digestChars, outputPath) : `FALLO tras ${trail.length} intento(s):\n${failureText}`;
+
       store.completeTask({
         task_id: task.id,
-        status: res.ok ? "completed" : "failed",
+        status: ok ? "completed" : "failed",
         summary: digest,
         verification: JSON.stringify({
-          model: decision.model,
-          conversation_id: res.conversation_id || null,
-          duration_seconds: res.duration_seconds ?? null,
-          num_turns: res.num_turns ?? null,
-          usage: res.usage,
-          denied_actions: res.denied_actions || [],
-          denied_commands: res.denied_commands || [],
+          worker: winner ? winner.worker : null,
+          model: winner ? winner.model : null,
+          trail,
+          conversation_id: lastAgy ? lastAgy.conversation_id || null : null,
+          duration_seconds: shown ? shown.duration_seconds ?? null : null,
+          num_turns: lastAgy ? lastAgy.num_turns ?? null : null,
+          usage: shown ? shown.usage || null : null,
+          denied_actions: lastAgy ? lastAgy.denied_actions || [] : [],
+          denied_commands: lastAgy ? lastAgy.denied_commands || [] : [],
+          changed_files: lastHermes ? lastHermes.changed_files || [] : [],
           output_path: outputPath,
         }),
         completed_by: "antigravity",
       });
       store.appendEvent("dispatch_done", {
         id: task.id,
-        ok: res.ok,
-        model: decision.model,
-        total_tokens: res.usage ? res.usage.total_tokens : null,
+        ok,
+        worker: winner ? winner.worker : null,
+        model: winner ? winner.model : null,
+        attempts: trail.map((t) => t.worker),
+        total_tokens: shown && shown.usage ? shown.usage.total_tokens ?? null : null,
       });
       return {
-        ok: res.ok,
-        status: res.status,
+        ok,
+        status: shown ? shown.status : "ERROR",
+        worker: winner ? winner.worker : null,
+        model: winner ? winner.model : null,
         digest,
-        usage: res.usage,
-        denied_actions: res.denied_actions || [],
-        denied_commands: res.denied_commands || [],
-        suggested_allow: res.suggested_allow || [],
+        usage: shown ? shown.usage || null : null,
+        trail,
+        denied_actions: lastAgy ? lastAgy.denied_actions || [] : [],
+        denied_commands: lastAgy ? lastAgy.denied_commands || [] : [],
+        suggested_allow: lastAgy ? lastAgy.suggested_allow || [] : [],
+        changed_files: lastHermes ? lastHermes.changed_files || [] : [],
         output_path: outputPath,
-        conversation_id: res.conversation_id || null,
+        conversation_id: lastAgy ? lastAgy.conversation_id || null : null,
       };
     } catch (err) {
       store.completeTask({ task_id: task.id, status: "failed", summary: `FALLO interno: ${err.message}`, completed_by: "antigravity" });
-      store.appendEvent("dispatch_done", { id: task.id, ok: false, model: decision.model, error: err.message });
-      return { ok: false, status: "ERROR", digest: `FALLO interno: ${err.message}`, usage: null, output_path: null };
+      store.appendEvent("dispatch_done", { id: task.id, ok: false, model: firstLabel, error: err.message });
+      return { ok: false, status: "ERROR", digest: `FALLO interno: ${err.message}`, usage: null, trail, output_path: null };
     }
   };
 
@@ -425,11 +505,12 @@ export async function dispatchTask(store, args = {}, deps = {}) {
       dispatched: true,
       async: true,
       task_id: task.id,
-      decision,
+      decision: firstDecision,
+      plan: attempts,
       hint: "Consulta el resultado con antigravity_list_tasks (status completed/failed); el digest queda en result.summary.",
     };
   }
 
   const result = await execute();
-  return { dispatched: true, async: false, task_id: task.id, decision, ...result };
+  return { dispatched: true, async: false, task_id: task.id, decision: firstDecision, plan: attempts, ...result };
 }

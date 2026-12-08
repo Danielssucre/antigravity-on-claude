@@ -3,7 +3,9 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { decide, parseUsage, pressureFor, poolOf, poolStatus } from "../mcp-server/router.mjs";
+import { execFileSync } from "node:child_process";
+import { decide, parseUsage, planAttempts, pressureFor, poolOf, poolStatus } from "../mcp-server/router.mjs";
+import { runHermes, validateHermesArgs, wrapPromptHermes } from "../mcp-server/hermes.mjs";
 import { BridgeStore } from "../mcp-server/bridge-store.mjs";
 import {
   buildAllowList,
@@ -464,4 +466,316 @@ test("S6. wrapPrompt instruye respuesta directa, lista los comandos permitidos y
   assert.match(withFind, /ls, find/);
   assert.doesNotMatch(withFind, /por ejemplo find/);
   assert.match(withFind, /sort, cat, sed/);
+});
+
+// ---------- Politica de trabajador (Hermes gratis / Antigravity) ----------
+
+test("W1. planAttempts: la politica decide quien trabaja", () => {
+  assert.deepEqual(planAttempts({ sensitivity: "private", complexity: "bulk" }), ["antigravity"]);
+  assert.deepEqual(planAttempts({}), ["antigravity"], "por defecto todo es privado");
+  assert.deepEqual(planAttempts({ sensitivity: "public", complexity: "bulk" }), ["hermes", "antigravity"]);
+  assert.deepEqual(planAttempts({ sensitivity: "public", complexity: "standard" }), ["hermes", "antigravity"]);
+  assert.deepEqual(planAttempts({ sensitivity: "public", complexity: "hard" }), ["antigravity"]);
+  assert.deepEqual(planAttempts({ sensitivity: "public", complexity: "bulk", escalate: false }), ["hermes"]);
+  assert.deepEqual(planAttempts({ worker: "antigravity", sensitivity: "public", complexity: "bulk" }), ["antigravity"]);
+  assert.deepEqual(planAttempts({ worker: "hermes", sensitivity: "public", complexity: "hard" }), ["hermes", "antigravity"]);
+  assert.throws(() => planAttempts({ worker: "hermes", sensitivity: "private" }), /public/);
+  assert.throws(() => planAttempts({ worker: "otro" }), /worker/);
+  assert.throws(() => planAttempts({ sensitivity: "secreto" }), /sensitivity/);
+});
+
+const fakeHermesRun = (overrides = {}) => async (opts) => ({
+  ok: true,
+  status: "SUCCESS",
+  response: "HERMES: hecho con " + opts.model,
+  usage: { total_tokens: 900, api_calls: 2, estimated_cost_usd: 0 },
+  duration_seconds: 3.2,
+  model: opts.model,
+  provider: opts.provider,
+  changed_files: [],
+  error: null,
+  ...overrides,
+});
+const mustNotRun = (who) => async () => {
+  throw new Error(`${who} no debia ejecutarse`);
+};
+
+test("D8. public + bulk: trabaja Hermes, no se toca Antigravity ni se lee su cuota", async () => {
+  const { base, store, project } = makeStore();
+  try {
+    let usageReads = 0;
+    const res = await dispatchTask(
+      store,
+      { title: "t", prompt: "x", cwd: project, complexity: "bulk", sensitivity: "public" },
+      { readUsage: async () => { usageReads++; return okUsage(); }, runAgy: mustNotRun("agy"), runHermes: fakeHermesRun() }
+    );
+    assert.equal(res.ok, true);
+    assert.equal(res.worker, "hermes");
+    assert.equal(res.model, "upstage/solar-mini-4-5:free");
+    assert.match(res.digest, /HERMES: hecho/);
+    assert.equal(res.trail.length, 1);
+    assert.equal(usageReads, 0);
+    const task = store.getTask(res.task_id);
+    assert.equal(task.status, "completed");
+    assert.equal(JSON.parse(task.result.verification).worker, "hermes");
+    assert.equal(task.metadata.sensitivity, "public");
+  } finally {
+    fs.rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test("D9. private (por defecto): nunca se llama a Hermes", async () => {
+  const { base, store, project } = makeStore();
+  try {
+    const res = await dispatchTask(
+      store,
+      { title: "t", prompt: "x", cwd: project, complexity: "bulk" },
+      { readUsage: okUsage, runAgy: fakeRun(), runHermes: mustNotRun("hermes") }
+    );
+    assert.equal(res.ok, true);
+    assert.equal(res.worker, "antigravity");
+    assert.deepEqual(res.plan, ["antigravity"]);
+  } finally {
+    fs.rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test("D10. si Hermes falla, escala a Antigravity y deja ambos intentos en el rastro", async () => {
+  const { base, store, project } = makeStore();
+  try {
+    const res = await dispatchTask(
+      store,
+      { title: "t", prompt: "x", cwd: project, complexity: "standard", sensitivity: "public" },
+      {
+        readUsage: okUsage,
+        runAgy: fakeRun(),
+        runHermes: fakeHermesRun({ ok: false, status: "FAILED", response: "", usage: null, error: "Model no disponible" }),
+      }
+    );
+    assert.equal(res.ok, true);
+    assert.equal(res.worker, "antigravity");
+    assert.equal(res.trail.length, 2);
+    assert.equal(res.trail[0].worker, "hermes");
+    assert.equal(res.trail[0].ok, false);
+    assert.match(res.trail[0].error, /Model no disponible/);
+    assert.equal(res.trail[1].worker, "antigravity");
+    assert.equal(store.getTask(res.task_id).status, "completed");
+  } finally {
+    fs.rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test("D11. Hermes falla y la cuota de Antigravity no permite escalar: falla con el motivo de ambos", async () => {
+  const { base, store, project } = makeStore();
+  try {
+    const res = await dispatchTask(
+      store,
+      { title: "t", prompt: "x", cwd: project, complexity: "bulk", sensitivity: "public" },
+      {
+        readUsage: async () => ({ ok: true, usage: usageWith({ gw: 0, cw: 0 }), raw: "", error: null }),
+        runAgy: mustNotRun("agy"),
+        runHermes: fakeHermesRun({ ok: false, status: "TIMEOUT", response: "", usage: null, error: "hermes excedio 10s" }),
+      }
+    );
+    assert.equal(res.dispatched, true);
+    assert.equal(res.ok, false);
+    assert.equal(store.getTask(res.task_id).status, "failed");
+    assert.match(res.digest, /hermes/);
+    assert.match(res.digest, /TIMEOUT/);
+    assert.match(res.digest, /no se delego \(keep_local\)/);
+  } finally {
+    fs.rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test("D12. worker hermes con datos privados se rechaza antes de crear tarea", async () => {
+  const { base, store, project } = makeStore();
+  try {
+    await assert.rejects(
+      () => dispatchTask(store, { title: "t", prompt: "x", cwd: project, worker: "hermes" }, { readUsage: okUsage, runAgy: mustNotRun("agy"), runHermes: mustNotRun("hermes") }),
+      /public/
+    );
+    await assert.rejects(
+      () => dispatchTask(store, { title: "t", prompt: "x", cwd: project, sensitivity: "secreto" }, { readUsage: okUsage }),
+      /sensitivity/
+    );
+    assert.equal(store.listTasks({}).length, 0);
+  } finally {
+    fs.rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test("D13. public + hard va directo a Antigravity (el modelo gratis es pequeño)", async () => {
+  const { base, store, project } = makeStore();
+  try {
+    const res = await dispatchTask(
+      store,
+      { title: "t", prompt: "x", cwd: project, complexity: "hard", sensitivity: "public" },
+      { readUsage: okUsage, runAgy: fakeRun(), runHermes: mustNotRun("hermes") }
+    );
+    assert.equal(res.worker, "antigravity");
+    assert.deepEqual(res.plan, ["antigravity"]);
+  } finally {
+    fs.rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test("D14. escalate:false: si Hermes falla no se gasta cuota de Antigravity", async () => {
+  const { base, store, project } = makeStore();
+  try {
+    const res = await dispatchTask(
+      store,
+      { title: "t", prompt: "x", cwd: project, complexity: "bulk", sensitivity: "public", escalate: false },
+      { readUsage: mustNotRun("readUsage"), runAgy: mustNotRun("agy"), runHermes: fakeHermesRun({ ok: false, status: "FAILED", response: "", usage: null, error: "x" }) }
+    );
+    assert.equal(res.ok, false);
+    assert.equal(res.trail.length, 1);
+    assert.equal(store.getTask(res.task_id).status, "failed");
+  } finally {
+    fs.rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test("D15. hermes_model / hermes_toolsets invalidos se rechazan", async () => {
+  const { base, store, project } = makeStore();
+  try {
+    const deps = { readUsage: okUsage, runAgy: fakeRun(), runHermes: fakeHermesRun() };
+    await assert.rejects(() => dispatchTask(store, { title: "t", prompt: "x", cwd: project, sensitivity: "public", hermes_model: "x; rm -rf /" }, deps), /hermes_model/);
+    await assert.rejects(() => dispatchTask(store, { title: "t", prompt: "x", cwd: project, sensitivity: "public", hermes_toolsets: ["file", "a b"] }, deps), /toolset/);
+    assert.equal(store.listTasks({}).length, 0);
+  } finally {
+    fs.rmSync(base, { recursive: true, force: true });
+  }
+});
+
+// ---------- runHermes con un `hermes` falso (cero llamadas reales) ----------
+
+function makeFakeHermes() {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "fake-hermes-"));
+  const bin = path.join(dir, "hermes");
+  fs.writeFileSync(
+    bin,
+    [
+      "#!/usr/bin/env node",
+      'const fs = require("node:fs"); const path = require("node:path");',
+      "const a = process.argv.slice(2);",
+      'const uf = a[a.indexOf("--usage-file") + 1];',
+      "if (process.env.FAKE_HERMES_USAGE) fs.writeFileSync(uf, process.env.FAKE_HERMES_USAGE);",
+      'if (process.env.FAKE_HERMES_WRITE) fs.writeFileSync(path.join(process.cwd(), process.env.FAKE_HERMES_WRITE), "x");',
+      "if (process.env.FAKE_HERMES_ARGS) fs.writeFileSync(process.env.FAKE_HERMES_ARGS, JSON.stringify(a));",
+      'process.stdout.write(process.env.FAKE_HERMES_OUT || "");',
+      "",
+    ].join("\n"),
+    { mode: 0o755 }
+  );
+  return { dir, bin, argsFile: path.join(dir, "args.json") };
+}
+
+async function withFakeHermes(env, fn) {
+  const fake = makeFakeHermes();
+  const keys = ["FAKE_HERMES_USAGE", "FAKE_HERMES_WRITE", "FAKE_HERMES_OUT", "FAKE_HERMES_ARGS"];
+  const prev = Object.fromEntries(keys.map((k) => [k, process.env[k]]));
+  for (const k of keys) delete process.env[k];
+  Object.assign(process.env, { FAKE_HERMES_ARGS: fake.argsFile }, env);
+  try {
+    return await fn(fake);
+  } finally {
+    for (const k of keys) {
+      if (prev[k] === undefined) delete process.env[k];
+      else process.env[k] = prev[k];
+    }
+    fs.rmSync(fake.dir, { recursive: true, force: true });
+  }
+}
+
+const USAGE_OK = JSON.stringify({ completed: true, failed: false, input_tokens: 8631, output_tokens: 189, cache_read_tokens: 4096, total_tokens: 8820, api_calls: 2, estimated_cost_usd: 0 });
+
+test("H1. runHermes exito: usa -z, el modelo, el proveedor y el usage-file; devuelve tokens y costo", async () => {
+  await withFakeHermes({ FAKE_HERMES_USAGE: USAGE_OK, FAKE_HERMES_OUT: "5 archivos, 197 lineas\n" }, async (fake) => {
+    const res = await runHermes({ prompt: "hola", cwd: os.tmpdir(), bin: fake.bin });
+    assert.equal(res.ok, true);
+    assert.equal(res.status, "SUCCESS");
+    assert.equal(res.response, "5 archivos, 197 lineas");
+    assert.equal(res.usage.total_tokens, 8820);
+    assert.equal(res.usage.estimated_cost_usd, 0);
+    const argv = JSON.parse(fs.readFileSync(fake.argsFile, "utf8"));
+    assert.equal(argv[0], "-z");
+    assert.equal(argv[argv.indexOf("-m") + 1], "upstage/solar-mini-4-5:free");
+    assert.equal(argv[argv.indexOf("--provider") + 1], "nous");
+    assert.equal(argv[argv.indexOf("--reasoning") + 1], "low");
+    assert.equal(argv[argv.indexOf("-t") + 1], "file,terminal");
+    assert.ok(argv.includes("--usage-file"));
+    assert.ok(!argv.includes("--yolo"));
+  });
+});
+
+test("H2. error del proveedor impreso en stdout con codigo 0: se detecta como FAILED por el usage-file", async () => {
+  const usage = JSON.stringify({ completed: false, failed: false, api_calls: 1 });
+  const out = "Model 'stealth/tinsel-alpha' isn't available on Nous Portal.\nProvider said: HTTP 404\n";
+  await withFakeHermes({ FAKE_HERMES_USAGE: usage, FAKE_HERMES_OUT: out }, async (fake) => {
+    const res = await runHermes({ prompt: "p", cwd: os.tmpdir(), bin: fake.bin });
+    assert.equal(res.ok, false);
+    assert.equal(res.status, "FAILED");
+    assert.match(res.error, /isn't available/);
+  });
+});
+
+test("H3. sin usage-file ni salida: FAILED con diagnostico; completado pero vacio: EMPTY_RESPONSE", async () => {
+  await withFakeHermes({}, async (fake) => {
+    const res = await runHermes({ prompt: "p", cwd: os.tmpdir(), bin: fake.bin });
+    assert.equal(res.ok, false);
+    assert.equal(res.status, "FAILED");
+    assert.match(res.error, /codigo/);
+  });
+  await withFakeHermes({ FAKE_HERMES_USAGE: USAGE_OK, FAKE_HERMES_OUT: "" }, async (fake) => {
+    const res = await runHermes({ prompt: "p", cwd: os.tmpdir(), bin: fake.bin });
+    assert.equal(res.ok, false);
+    assert.equal(res.status, "EMPTY_RESPONSE");
+  });
+});
+
+test("H4. guarda de solo lectura: archivos nuevos en modo plan => fallo; en accept-edits => se listan", async () => {
+  const repo = fs.mkdtempSync(path.join(os.tmpdir(), "hermes-repo-"));
+  try {
+    execFileSync("git", ["init", "-q"], { cwd: repo });
+    await withFakeHermes({ FAKE_HERMES_USAGE: USAGE_OK, FAKE_HERMES_OUT: "listo", FAKE_HERMES_WRITE: "nuevo.txt" }, async (fake) => {
+      const plan = await runHermes({ prompt: "p", cwd: repo, mode: "plan", bin: fake.bin });
+      assert.equal(plan.ok, false);
+      assert.equal(plan.status, "MODIFIED_FILES_IN_PLAN_MODE");
+      assert.ok(plan.changed_files.some((l) => l.includes("nuevo.txt")));
+      assert.match(plan.error, /nuevo\.txt/);
+      fs.rmSync(path.join(repo, "nuevo.txt"));
+
+      const edits = await runHermes({ prompt: "p", cwd: repo, mode: "accept-edits", bin: fake.bin });
+      assert.equal(edits.ok, true);
+      assert.ok(edits.changed_files.some((l) => l.includes("nuevo.txt")));
+    });
+  } finally {
+    fs.rmSync(repo, { recursive: true, force: true });
+  }
+});
+
+test("H5. archivos que ya estaban sin commit antes de correr no cuentan como cambios del agente", async () => {
+  const repo = fs.mkdtempSync(path.join(os.tmpdir(), "hermes-repo-"));
+  try {
+    execFileSync("git", ["init", "-q"], { cwd: repo });
+    fs.writeFileSync(path.join(repo, "previo.txt"), "ya estaba");
+    await withFakeHermes({ FAKE_HERMES_USAGE: USAGE_OK, FAKE_HERMES_OUT: "listo" }, async (fake) => {
+      const res = await runHermes({ prompt: "p", cwd: repo, mode: "plan", bin: fake.bin });
+      assert.equal(res.ok, true);
+      assert.deepEqual(res.changed_files, []);
+    });
+  } finally {
+    fs.rmSync(repo, { recursive: true, force: true });
+  }
+});
+
+test("H6. validateHermesArgs y wrapPromptHermes", () => {
+  assert.doesNotThrow(() => validateHermesArgs({ model: "upstage/solar-mini-4-5:free", toolsets: ["file", "terminal"] }));
+  assert.throws(() => validateHermesArgs({ model: "a b" }), /hermes_model/);
+  assert.throws(() => validateHermesArgs({ toolsets: [] }), /non-empty/);
+  assert.throws(() => validateHermesArgs({ toolsets: ["ok", "x;y"] }), /toolset/);
+  assert.match(wrapPromptHermes("haz algo", 100, "plan"), /SOLO LECTURA/);
+  assert.match(wrapPromptHermes("haz algo", 100, "accept-edits"), /editar archivos/);
+  assert.match(wrapPromptHermes("haz algo", 100), /Responde directamente/);
 });

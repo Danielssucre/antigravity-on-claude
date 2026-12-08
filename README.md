@@ -27,7 +27,7 @@
 
 ### 6. Simbiosis: delegación con control de cuota
 - `antigravity_quota` — Lee la cuota real (`agy usage`: pools Gemini y Claude/GPT, ventanas semanal y de 5 horas) y previsualiza qué se delegaría para cada nivel (`bulk`, `standard`, `hard`).
-- `antigravity_dispatch` — Lanza un agente de Antigravity (`agy -p`) con enrutamiento de modelo según cuota. Crea la tarea en el bus, guarda la salida completa en `~/.antigravity-claude-bridge/outputs/<task_id>.md` y devuelve solo un **digest corto**. Puede negarse (`keep_local` / `defer`) para proteger tokens escasos.
+- `antigravity_dispatch` — Delega a un trabajador: un modelo gratis de Hermes (`hermes -z`, solo datos no sensibles) y/o un agente de Antigravity (`agy -p`), con enrutamiento según cuota y sensibilidad. Crea la tarea en el bus, guarda la salida completa en `~/.antigravity-claude-bridge/outputs/<task_id>.md` y devuelve solo un **digest corto**. Puede negarse (`keep_local` / `defer`) para proteger tokens escasos.
 - Comando `/ag-simbiosis <objetivo>` — protocolo completo: cuota → clasificar → delegar → revisar → integrar.
 
 **Política de cuota (sobre el % semanal restante):** `normal` (≥40%) todo; `tight` (<40%) las tareas `standard` bajan a esfuerzo bajo; `critical` (<15%) solo se delega trabajo `hard` (calidad primero); `exhausted` (≤3%) nada. Si la ventana de 5 horas está agotada, se aplaza o se usa el otro pool. Si la cuota no se puede leer, falla cerrado (usa `force` para saltarlo).
@@ -37,6 +37,22 @@
 **Configuración opcional:** `AGY_BIN` (ruta del binario `agy`), `AG_ROUTES_JSON` (sobrescribe modelos por nivel, p. ej. `{"hard":["gemini-4-neon-xhigh"]}`). Revisa `agy models` para calibrar qué familia es más potente en tu cuenta.
 
 **Costo a tener en cuenta:** cada llamada a `agy` consume ~25K tokens de overhead fijo (prompt del agente), así que conviene agrupar tareas pequeñas en una sola.
+
+## Quién hace qué: el usuario pide, Claude decide
+
+Claude no pregunta qué modelo usar: clasifica cada tarea por **sensibilidad** y **complejidad** y deja `worker: "auto"`.
+
+| Sensibilidad | Complejidad | Quién trabaja |
+| :--- | :--- | :--- |
+| `private` (por defecto) | cualquiera | Solo Antigravity (con control de cuota) |
+| `public` | `bulk` / `standard` | Hermes gratis primero; si falla, escala a Antigravity |
+| `public` | `hard` | Antigravity |
+
+- **`private` es el valor por defecto y ante la duda.** Datos personales, médicos, financieros, credenciales, de clientes o código propietario nunca salen a modelos gratuitos de terceros (suelen registrar los prompts). `worker: "hermes"` con datos `private` se rechaza antes de crear la tarea.
+- **Hermes** corre con `hermes -z` (una sola ejecución, sin sesión larga). Modelo por defecto `upstage/solar-mini-4-5:free` por el proveedor `nous` (sobrescribible con `HERMES_FREE_MODEL` / `HERMES_PROVIDER` o `hermes_model`). El éxito se decide con el `--usage-file` (`completed: true`), porque Hermes imprime los errores del proveedor con código de salida 0.
+- **Guarda de solo lectura:** `hermes -z` aprueba todo automáticamente. En modo `plan` se compara `git status` antes y después; si el agente cambió algún archivo, la tarea se marca como fallida (`MODIFIED_FILES_IN_PLAN_MODE`) y se listan los archivos (no se revierte nada solo).
+- **Medido (n=1 cada una, `solar-mini-4-5:free`, costo $0):** tarea trivial 12 s y 8.8K tokens; razonamiento sobre dos archivos 60 s y 166K tokens en 14 llamadas, respuesta correcta. Es lento pero no gasta cuota de Antigravity ni de Claude.
+- **Evitar sesiones largas de Hermes sobre modelos Gemini:** comparten la cuota de Antigravity. Los trabajadores deben ser ejecuciones nuevas y cortas.
 
 ## Calibración de modelos y limitaciones conocidas
 

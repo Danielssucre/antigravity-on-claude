@@ -301,7 +301,7 @@ const TOOLS = [
   {
     name: "antigravity_dispatch",
     description:
-      "Delegate a task to an Antigravity agent (`agy -p`) with quota-aware model routing. Checks quota first and may refuse (keep_local/defer) to protect scarce tokens. Creates a task in the bus, stores the full output on disk and returns only a short digest. Use for high-volume/low-judgment work (repo exploration, drafts, boilerplate); keep decisions and final review in Claude. Each call has ~25K tokens of agent overhead, so batch small tasks together.",
+      "Delegate a task to a worker with quota-aware routing: a free Hermes model (non-sensitive data only) and/or an Antigravity agent (`agy -p`). Claude decides the route from the user's request via worker/sensitivity/complexity. Checks quota first and may refuse (keep_local/defer) to protect scarce tokens. Creates a task in the bus, stores the full output on disk and returns only a short digest. Use for high-volume/low-judgment work (repo exploration, drafts, boilerplate); keep decisions and final review in Claude. Each call has ~25K tokens of agent overhead, so batch small tasks together.",
     inputSchema: {
       type: "object",
       required: ["title", "prompt"],
@@ -330,6 +330,27 @@ const TOOLS = [
         timeout_s: { type: "integer", minimum: 10, maximum: 900, default: 240 },
         max_digest_chars: { type: "integer", minimum: 500, maximum: 20000, default: 4000 },
         add_dirs: { type: "array", items: { type: "string" }, description: "Extra directories the agent may access." },
+        worker: {
+          type: "string",
+          enum: ["auto", "hermes", "antigravity"],
+          default: "auto",
+          description:
+            "Who works. 'auto' (default) lets the policy decide: sensitivity 'private' -> Antigravity only; sensitivity 'public' with bulk/standard -> free Hermes model first, escalating to Antigravity if it fails; 'hard' always Antigravity. 'hermes' requires sensitivity 'public'.",
+        },
+        sensitivity: {
+          type: "string",
+          enum: ["private", "public"],
+          default: "private",
+          description:
+            "'private' (default) = data must NOT leave to free third-party models (personal, medical, financial, proprietary code). 'public' = non-sensitive material (e.g. public repos); only then may a free Hermes model see it.",
+        },
+        escalate: { type: "boolean", default: true, description: "If the first worker (Hermes) fails, retry with Antigravity (subject to quota)." },
+        hermes_model: { type: "string", description: "Optional Hermes model id (default upstage/solar-mini-4-5:free, provider nous)." },
+        hermes_toolsets: {
+          type: "array",
+          items: { type: "string" },
+          description: "Hermes toolsets (default ['file','terminal']). Hermes one-shot auto-approves everything; in mode 'plan' file changes are detected via git status and reported as failure.",
+        },
         allow_commands: {
           type: "array",
           items: { type: "string" },

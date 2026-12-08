@@ -30,8 +30,26 @@ Use these 20 MCP tools to work directly on the user's local projects and files w
 
 ### 5. Symbiosis: quota-aware delegation (2 tools)
 - `antigravity_quota()` — Real Antigravity quota (weekly + 5-hour, Gemini and Claude/GPT pools) and a preview of what would be delegated per complexity. **Call before delegating.**
-- `antigravity_dispatch(title, prompt, complexity?, cwd?, mode?, model?, force?, wait?, timeout_s?, max_digest_chars?, add_dirs?, allow_commands?)` — Run an Antigravity agent (`agy -p`) with model routing by quota. Returns a short digest; the full output is stored on disk (`output_path`). May answer `keep_local` or `defer` instead of spending scarce tokens.
+- `antigravity_dispatch(title, prompt, complexity?, cwd?, mode?, model?, force?, wait?, timeout_s?, max_digest_chars?, add_dirs?, allow_commands?, worker?, sensitivity?, escalate?, hermes_model?, hermes_toolsets?)` — Run an Antigravity agent (`agy -p`) with model routing by quota. Returns a short digest; the full output is stored on disk (`output_path`). May answer `keep_local` or `defer` instead of spending scarce tokens.
 - Delegate volume/low-judgment work (`bulk`/`standard`); keep decisions, ambiguity, security and final review in Claude. Never spend a model on what a command can do. Each agent call has ~25K tokens of fixed overhead: batch small tasks. Full protocol: `/ag-simbiosis`.
+
+## Decision policy: the user asks, Claude decides
+
+The user states WHAT they want; Claude chooses WHO does the work. Do not ask the user which model or worker to use. For each request (or sub-task):
+
+1. **Can a command do it?** (search, list, count, run tests, git) -> `antigravity_run_command` / `antigravity_grep_search` / `antigravity_find_files`. No model, zero tokens.
+2. **Is it a decision, an ambiguity, security-sensitive, or the final review?** -> Claude does it. Never delegate.
+3. **Otherwise classify two things:**
+   - `sensitivity`: `private` (default) unless the material is clearly non-sensitive (public repo code, public documentation). Personal, medical, financial, credentials, client or proprietary material is ALWAYS `private`. If unsure -> `private`.
+   - `complexity`: `bulk` (volume, low judgment) / `standard` / `hard` (high stakes, where an error is expensive).
+4. **Call `antigravity_dispatch` with those two fields and leave `worker: "auto"`:**
+   - `private` -> Antigravity only (quota-aware).
+   - `public` + `bulk`/`standard` -> free Hermes model first (costs no Antigravity or Claude quota), escalating to Antigravity if it fails.
+   - `hard` -> Antigravity.
+5. **Quota:** when several delegations are planned, call `antigravity_quota` first. With Gemini weekly quota low (< 15%), prefer Hermes (only if `public`) or do it locally instead of spending it.
+6. **Review:** read the digest, not the full output (`output_path`) unless needed; verify with a cheap local check (`git diff`, tests).
+
+Known limits: Hermes one-shot (`hermes -z`) auto-approves every action, so it never sees `private` data and, in `plan` mode, any file change it makes is detected through `git status` and reported as a failure. Hermes free models are slow (a two-file reasoning task took ~60 s) and their availability changes (`qwen4-max:free` already ended its free period).
 
 ## Golden Rules
 1. Always locate the project first via `antigravity_list_projects` or `antigravity_find_files`.

@@ -195,3 +195,36 @@ export function routesFromEnv(env = process.env) {
     return undefined;
   }
 }
+
+// ---------- Politica de trabajador: quien hace la tarea y en que orden ----------
+
+export const WORKERS = ["auto", "hermes", "antigravity"];
+export const SENSITIVITIES = ["private", "public"];
+
+/**
+ * Orden de intentos ("hermes" = modelo gratis de un tercero via Hermes; "antigravity" = Gemini via agy).
+ * Politica (la decide Claude a partir de la peticion del usuario):
+ *  - private (por defecto): NUNCA sale a modelos gratuitos de terceros -> solo Antigravity.
+ *  - public + bulk/standard: Hermes gratis primero; si falla y escalate=true, Antigravity.
+ *  - public + hard: Antigravity (el modelo gratuito disponible es pequeño).
+ *  - worker explicito se respeta; "hermes" exige sensitivity "public".
+ * La cuota NO se mira aqui: el intento "antigravity" pasa luego por decide().
+ */
+export function planAttempts({ worker = "auto", sensitivity = "private", complexity = "standard", escalate = true } = {}) {
+  if (!WORKERS.includes(worker)) throw new Error(`worker must be one of: ${WORKERS.join(", ")}`);
+  if (!SENSITIVITIES.includes(sensitivity)) throw new Error(`sensitivity must be one of: ${SENSITIVITIES.join(", ")}`);
+  if (!COMPLEXITIES.includes(complexity)) throw new Error(`complexity must be one of: ${COMPLEXITIES.join(", ")}`);
+
+  if (worker === "hermes") {
+    if (sensitivity !== "public") {
+      throw new Error("Hermes usa modelos gratuitos de terceros: requiere sensitivity 'public' (datos no sensibles)");
+    }
+    return escalate ? ["hermes", "antigravity"] : ["hermes"];
+  }
+  if (worker === "antigravity") return ["antigravity"];
+
+  if (sensitivity === "public" && complexity !== "hard") {
+    return escalate ? ["hermes", "antigravity"] : ["hermes"];
+  }
+  return ["antigravity"];
+}
