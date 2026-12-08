@@ -45,8 +45,10 @@ Claude no pregunta qué modelo usar: clasifica cada tarea por **sensibilidad** y
 | Sensibilidad | Complejidad | Quién trabaja |
 | :--- | :--- | :--- |
 | `private` (por defecto) | cualquiera | Solo Antigravity (con control de cuota) |
-| `public` | `bulk` / `standard` | Hermes gratis primero; si falla, escala a Antigravity |
-| `public` | `hard` | Antigravity |
+| `public` | `bulk` / `standard` | Antigravity; Hermes gratis solo como respaldo si Antigravity no puede (cuota) o falla |
+| `public` | `hard` | Antigravity (sin respaldo gratuito) |
+
+Antigravity es el trabajador por defecto. Hermes se elige a propósito (`worker: "hermes"`, solo datos `public`) cuando conviene otro arnés u otro modelo: el mismo modelo puede comportarse distinto según el arnés donde corre.
 
 - **`private` es el valor por defecto y ante la duda.** Datos personales, médicos, financieros, credenciales, de clientes o código propietario nunca salen a modelos gratuitos de terceros (suelen registrar los prompts). `worker: "hermes"` con datos `private` se rechaza antes de crear la tarea.
 - **Hermes** corre con `hermes -z` (una sola ejecución, sin sesión larga). Modelo por defecto `upstage/solar-mini-4-5:free` por el proveedor `nous` (sobrescribible con `HERMES_FREE_MODEL` / `HERMES_PROVIDER` o `hermes_model`). El éxito se decide con el `--usage-file` (`completed: true`), porque Hermes imprime los errores del proveedor con código de salida 0.

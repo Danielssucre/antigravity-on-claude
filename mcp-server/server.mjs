@@ -335,7 +335,7 @@ const TOOLS = [
           enum: ["auto", "hermes", "antigravity"],
           default: "auto",
           description:
-            "Who works. 'auto' (default) lets the policy decide: sensitivity 'private' -> Antigravity only; sensitivity 'public' with bulk/standard -> free Hermes model first, escalating to Antigravity if it fails; 'hard' always Antigravity. 'hermes' requires sensitivity 'public'.",
+            "Who works. 'auto' (default) = Antigravity. With sensitivity 'public' (and not 'hard') a free Hermes model is only a BACKUP, used if Antigravity cannot take the task (quota) or fails. 'hermes' = explicit choice of a different harness/model (Hermes first, Antigravity as backup); requires sensitivity 'public'. 'antigravity' = Antigravity only.",
         },
         sensitivity: {
           type: "string",
@@ -344,7 +344,7 @@ const TOOLS = [
           description:
             "'private' (default) = data must NOT leave to free third-party models (personal, medical, financial, proprietary code). 'public' = non-sensitive material (e.g. public repos); only then may a free Hermes model see it.",
         },
-        escalate: { type: "boolean", default: true, description: "If the first worker (Hermes) fails, retry with Antigravity (subject to quota)." },
+        escalate: { type: "boolean", default: true, description: "Allow the backup worker: Hermes after Antigravity (public data only, not 'hard'), or Antigravity after an explicit Hermes (subject to quota)." },
         hermes_model: { type: "string", description: "Optional Hermes model id (default upstage/solar-mini-4-5:free, provider nous)." },
         hermes_toolsets: {
           type: "array",

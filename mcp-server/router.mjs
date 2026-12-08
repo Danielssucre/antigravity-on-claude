@@ -205,9 +205,11 @@ export const SENSITIVITIES = ["private", "public"];
  * Orden de intentos ("hermes" = modelo gratis de un tercero via Hermes; "antigravity" = Gemini via agy).
  * Politica (la decide Claude a partir de la peticion del usuario):
  *  - private (por defecto): NUNCA sale a modelos gratuitos de terceros -> solo Antigravity.
- *  - public + bulk/standard: Hermes gratis primero; si falla y escalate=true, Antigravity.
- *  - public + hard: Antigravity (el modelo gratuito disponible es pequeño).
- *  - worker explicito se respeta; "hermes" exige sensitivity "public".
+ *  - auto: Antigravity es SIEMPRE el trabajador por defecto.
+ *  - public + bulk/standard + escalate: Hermes gratis como RESPALDO, solo si Antigravity no puede
+ *    (cuota) o falla. En "hard" no hay respaldo gratuito (el modelo disponible es pequeño).
+ *  - worker "hermes" es una eleccion explicita (otro arnes/modelo): Hermes primero y, con escalate,
+ *    Antigravity de respaldo; exige sensitivity "public".
  * La cuota NO se mira aqui: el intento "antigravity" pasa luego por decide().
  */
 export function planAttempts({ worker = "auto", sensitivity = "private", complexity = "standard", escalate = true } = {}) {
@@ -223,8 +225,7 @@ export function planAttempts({ worker = "auto", sensitivity = "private", complex
   }
   if (worker === "antigravity") return ["antigravity"];
 
-  if (sensitivity === "public" && complexity !== "hard") {
-    return escalate ? ["hermes", "antigravity"] : ["hermes"];
-  }
+  // auto: Antigravity primero; Hermes solo como respaldo con datos publicos y tareas no "hard".
+  if (sensitivity === "public" && complexity !== "hard" && escalate) return ["antigravity", "hermes"];
   return ["antigravity"];
 }

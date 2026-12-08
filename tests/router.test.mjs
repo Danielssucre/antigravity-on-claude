@@ -473,10 +473,10 @@ test("S6. wrapPrompt instruye respuesta directa, lista los comandos permitidos y
 test("W1. planAttempts: la politica decide quien trabaja", () => {
   assert.deepEqual(planAttempts({ sensitivity: "private", complexity: "bulk" }), ["antigravity"]);
   assert.deepEqual(planAttempts({}), ["antigravity"], "por defecto todo es privado");
-  assert.deepEqual(planAttempts({ sensitivity: "public", complexity: "bulk" }), ["hermes", "antigravity"]);
-  assert.deepEqual(planAttempts({ sensitivity: "public", complexity: "standard" }), ["hermes", "antigravity"]);
+  assert.deepEqual(planAttempts({ sensitivity: "public", complexity: "bulk" }), ["antigravity", "hermes"], "Hermes solo como respaldo");
+  assert.deepEqual(planAttempts({ sensitivity: "public", complexity: "standard" }), ["antigravity", "hermes"]);
   assert.deepEqual(planAttempts({ sensitivity: "public", complexity: "hard" }), ["antigravity"]);
-  assert.deepEqual(planAttempts({ sensitivity: "public", complexity: "bulk", escalate: false }), ["hermes"]);
+  assert.deepEqual(planAttempts({ sensitivity: "public", complexity: "bulk", escalate: false }), ["antigravity"]);
   assert.deepEqual(planAttempts({ worker: "antigravity", sensitivity: "public", complexity: "bulk" }), ["antigravity"]);
   assert.deepEqual(planAttempts({ worker: "hermes", sensitivity: "public", complexity: "hard" }), ["hermes", "antigravity"]);
   assert.throws(() => planAttempts({ worker: "hermes", sensitivity: "private" }), /public/);
@@ -500,13 +500,13 @@ const mustNotRun = (who) => async () => {
   throw new Error(`${who} no debia ejecutarse`);
 };
 
-test("D8. public + bulk: trabaja Hermes, no se toca Antigravity ni se lee su cuota", async () => {
+test("D8. worker hermes explicito + public: trabaja Hermes, no se toca Antigravity ni se lee su cuota", async () => {
   const { base, store, project } = makeStore();
   try {
     let usageReads = 0;
     const res = await dispatchTask(
       store,
-      { title: "t", prompt: "x", cwd: project, complexity: "bulk", sensitivity: "public" },
+      { title: "t", prompt: "x", cwd: project, complexity: "bulk", sensitivity: "public", worker: "hermes" },
       { readUsage: async () => { usageReads++; return okUsage(); }, runAgy: mustNotRun("agy"), runHermes: fakeHermesRun() }
     );
     assert.equal(res.ok, true);
@@ -540,12 +540,12 @@ test("D9. private (por defecto): nunca se llama a Hermes", async () => {
   }
 });
 
-test("D10. si Hermes falla, escala a Antigravity y deja ambos intentos en el rastro", async () => {
+test("D10. worker hermes explicito: si falla, escala a Antigravity y deja ambos intentos en el rastro", async () => {
   const { base, store, project } = makeStore();
   try {
     const res = await dispatchTask(
       store,
-      { title: "t", prompt: "x", cwd: project, complexity: "standard", sensitivity: "public" },
+      { title: "t", prompt: "x", cwd: project, complexity: "standard", sensitivity: "public", worker: "hermes" },
       {
         readUsage: okUsage,
         runAgy: fakeRun(),
@@ -570,7 +570,7 @@ test("D11. Hermes falla y la cuota de Antigravity no permite escalar: falla con 
   try {
     const res = await dispatchTask(
       store,
-      { title: "t", prompt: "x", cwd: project, complexity: "bulk", sensitivity: "public" },
+      { title: "t", prompt: "x", cwd: project, complexity: "bulk", sensitivity: "public", worker: "hermes" },
       {
         readUsage: async () => ({ ok: true, usage: usageWith({ gw: 0, cw: 0 }), raw: "", error: null }),
         runAgy: mustNotRun("agy"),
@@ -620,12 +620,12 @@ test("D13. public + hard va directo a Antigravity (el modelo gratis es pequeño)
   }
 });
 
-test("D14. escalate:false: si Hermes falla no se gasta cuota de Antigravity", async () => {
+test("D14. worker hermes explicito con escalate:false: si falla no se gasta cuota de Antigravity", async () => {
   const { base, store, project } = makeStore();
   try {
     const res = await dispatchTask(
       store,
-      { title: "t", prompt: "x", cwd: project, complexity: "bulk", sensitivity: "public", escalate: false },
+      { title: "t", prompt: "x", cwd: project, complexity: "bulk", sensitivity: "public", worker: "hermes", escalate: false },
       { readUsage: mustNotRun("readUsage"), runAgy: mustNotRun("agy"), runHermes: fakeHermesRun({ ok: false, status: "FAILED", response: "", usage: null, error: "x" }) }
     );
     assert.equal(res.ok, false);
@@ -778,4 +778,109 @@ test("H6. validateHermesArgs y wrapPromptHermes", () => {
   assert.match(wrapPromptHermes("haz algo", 100, "plan"), /SOLO LECTURA/);
   assert.match(wrapPromptHermes("haz algo", 100, "accept-edits"), /editar archivos/);
   assert.match(wrapPromptHermes("haz algo", 100), /Responde directamente/);
+});
+
+// ---------- Antigravity por defecto; Hermes solo como respaldo ----------
+
+test("D16. auto + public: trabaja Antigravity y Hermes ni se toca", async () => {
+  const { base, store, project } = makeStore();
+  try {
+    const res = await dispatchTask(
+      store,
+      { title: "t", prompt: "x", cwd: project, complexity: "bulk", sensitivity: "public" },
+      { readUsage: okUsage, runAgy: fakeRun(), runHermes: mustNotRun("hermes") }
+    );
+    assert.equal(res.ok, true);
+    assert.equal(res.worker, "antigravity");
+    assert.deepEqual(res.plan, ["antigravity", "hermes"]);
+    assert.equal(res.trail.length, 1);
+  } finally {
+    fs.rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test("D17. auto + public con la cuota de Antigravity agotada: respaldo en Hermes en vez de rendirse", async () => {
+  const { base, store, project } = makeStore();
+  try {
+    const res = await dispatchTask(
+      store,
+      { title: "t", prompt: "x", cwd: project, complexity: "bulk", sensitivity: "public" },
+      {
+        readUsage: async () => ({ ok: true, usage: usageWith({ gw: 0, cw: 0 }), raw: "", error: null }),
+        runAgy: mustNotRun("agy"),
+        runHermes: fakeHermesRun(),
+      }
+    );
+    assert.equal(res.dispatched, true);
+    assert.equal(res.ok, true);
+    assert.equal(res.worker, "hermes");
+    assert.equal(res.trail.length, 2);
+    assert.equal(res.trail[0].worker, "antigravity");
+    assert.equal(res.trail[0].skipped, true);
+    assert.equal(res.trail[1].worker, "hermes");
+    assert.equal(store.getTask(res.task_id).status, "completed");
+  } finally {
+    fs.rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test("D18. auto + public: si Antigravity falla (no es cuota), Hermes respalda", async () => {
+  const { base, store, project } = makeStore();
+  try {
+    const res = await dispatchTask(
+      store,
+      { title: "t", prompt: "x", cwd: project, complexity: "standard", sensitivity: "public" },
+      {
+        readUsage: okUsage,
+        runAgy: fakeRun({ ok: false, status: "EMPTY_RESPONSE", response: "", usage: null, error: "sin respuesta" }),
+        runHermes: fakeHermesRun(),
+      }
+    );
+    assert.equal(res.ok, true);
+    assert.equal(res.worker, "hermes");
+    assert.equal(res.trail[0].worker, "antigravity");
+    assert.equal(res.trail[0].ok, false);
+  } finally {
+    fs.rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test("D19. PRIVACIDAD: con datos private y cuota agotada no se usa Hermes ni se crea tarea", async () => {
+  const { base, store, project } = makeStore();
+  try {
+    const res = await dispatchTask(
+      store,
+      { title: "t", prompt: "x", cwd: project, complexity: "bulk", sensitivity: "private" },
+      {
+        readUsage: async () => ({ ok: true, usage: usageWith({ gw: 0, cw: 0 }), raw: "", error: null }),
+        runAgy: mustNotRun("agy"),
+        runHermes: mustNotRun("hermes"),
+      }
+    );
+    assert.equal(res.dispatched, false);
+    assert.equal(res.decision.action, "keep_local");
+    assert.deepEqual(res.plan, ["antigravity"]);
+    assert.equal(store.listTasks({}).length, 0);
+  } finally {
+    fs.rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test("D20. public + hard con cuota agotada: sin respaldo gratuito, no se delega", async () => {
+  const { base, store, project } = makeStore();
+  try {
+    const res = await dispatchTask(
+      store,
+      { title: "t", prompt: "x", cwd: project, complexity: "hard", sensitivity: "public" },
+      {
+        readUsage: async () => ({ ok: true, usage: usageWith({ gw: 0, cw: 0 }), raw: "", error: null }),
+        runAgy: mustNotRun("agy"),
+        runHermes: mustNotRun("hermes"),
+      }
+    );
+    assert.equal(res.dispatched, false);
+    assert.equal(store.listTasks({}).length, 0);
+  } finally {
+    fs.rmSync(base, { recursive: true, force: true });
+  }
 });

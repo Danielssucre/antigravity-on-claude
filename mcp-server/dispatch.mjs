@@ -294,8 +294,9 @@ function trailEntry(worker, model, res) {
  * Orquesta una delegacion completa. `deps` permite inyectar readUsage/runAgy/runHermes en tests.
  *
  * Quien trabaja lo decide planAttempts() (router.mjs) segun `worker`, `sensitivity` y `complexity`:
- *  - sensitivity "private" (por defecto) => solo Antigravity;
- *  - sensitivity "public" => Hermes gratis primero (bulk/standard) y, si falla, escalada a Antigravity.
+ *  - por defecto => Antigravity; sensitivity "private" => SOLO Antigravity (nada sale a modelos gratis);
+ *  - sensitivity "public" (y no "hard") => Hermes gratis como respaldo si Antigravity no puede (cuota) o falla;
+ *  - worker "hermes" (explicito, solo "public") => Hermes primero y Antigravity de respaldo.
  * El intento en Antigravity siempre pasa por el control de cuota (decide()).
  */
 export async function dispatchTask(store, args = {}, deps = {}) {
@@ -356,20 +357,22 @@ export async function dispatchTask(store, args = {}, deps = {}) {
   };
 
   // Si el primer intento es Antigravity y la cuota no permite delegar, no se crea tarea: se informa al instante.
+  // Si el plan tiene respaldo (Hermes, datos publicos), el bucle registra que Antigravity no se delego y sigue con Hermes.
   let firstDecision = null;
   if (attempts[0] === "antigravity") {
     const { u, decision } = await decideAgy();
-    if (decision.action !== "delegate") {
+    if (decision.action === "delegate") {
+      firstDecision = decision;
+    } else if (!attempts.includes("hermes")) {
       store.appendEvent("dispatch_skipped", { title: title.slice(0, 200), complexity, action: decision.action, reason: decision.reason });
       return { dispatched: false, decision, plan: attempts, usage_ok: u.ok, usage_error: u.error };
     }
-    firstDecision = decision;
   }
 
   const hermesCfg = hermesConfigFromEnv();
   const hModel = hermes_model || hermesCfg.model;
   const hToolsets = hermes_toolsets || DEFAULT_HERMES_TOOLSETS;
-  const firstLabel = attempts[0] === "hermes" ? hModel : firstDecision.model;
+  const firstLabel = attempts[0] === "hermes" || !firstDecision ? hModel : firstDecision.model;
 
   const task = store.sendTask({
     title,

@@ -43,9 +43,9 @@ The user states WHAT they want; Claude chooses WHO does the work. Do not ask the
    - `sensitivity`: `private` (default) unless the material is clearly non-sensitive (public repo code, public documentation). Personal, medical, financial, credentials, client or proprietary material is ALWAYS `private`. If unsure -> `private`.
    - `complexity`: `bulk` (volume, low judgment) / `standard` / `hard` (high stakes, where an error is expensive).
 4. **Call `antigravity_dispatch` with those two fields and leave `worker: "auto"`:**
-   - `private` -> Antigravity only (quota-aware).
-   - `public` + `bulk`/`standard` -> free Hermes model first (costs no Antigravity or Claude quota), escalating to Antigravity if it fails.
-   - `hard` -> Antigravity.
+   - Antigravity is the default worker (quota-aware). `private` goes to Antigravity ONLY.
+   - `public` + `bulk`/`standard`: a free Hermes model is a BACKUP, tried only if Antigravity cannot take the task (quota) or fails. `hard` has no free backup.
+   - Choose `worker: "hermes"` explicitly (data must be `public`) only when a different harness/model is likely to help, e.g. a second opinion on public material. The same model can behave differently depending on the harness; use that deliberately, not by default.
 5. **Quota:** when several delegations are planned, call `antigravity_quota` first. With Gemini weekly quota low (< 15%), prefer Hermes (only if `public`) or do it locally instead of spending it.
 6. **Review:** read the digest, not the full output (`output_path`) unless needed; verify with a cheap local check (`git diff`, tests).
 
