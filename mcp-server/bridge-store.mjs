@@ -3,6 +3,9 @@ import path from "node:path";
 import os from "node:os";
 import crypto from "node:crypto";
 import { WorkspaceOps } from "./workspace-ops.mjs";
+import { SnapshotStore } from "./snapshots.mjs";
+import { redactSecrets } from "./redact.mjs";
+import { resolveProfile } from "./profiles.mjs";
 
 const SAFE_KEY_RE = /^[a-zA-Z0-9._-]{1,128}$/;
 const ALLOWED_ROLES = new Set(["claude", "antigravity"]);
@@ -44,14 +47,19 @@ function safeReadJson(filePath, fallback) {
 export class BridgeStore {
   constructor(options = {}) {
     const bridgeEnv =
-      options.bridgeDir || process.env.ANTIGRAVITY_BRIDGE_DIR || path.join(os.homedir(), ".antigravity-claude-bridge");
+      options.bridgeDir ||
+      process.env.ANTIGRAVITY_BRIDGE_DIR ||
+      process.env.BRIDGE_DIR ||
+      path.join(os.homedir(), ".antigravity-claude-bridge");
     const brainEnv =
       options.brainDir || process.env.ANTIGRAVITY_BRAIN_DIR || path.join(os.homedir(), ".gemini", "antigravity", "brain");
 
+    this._explicitProfile = options.profile !== undefined ? resolveProfile(options.profile) : null;
     this.bridgeDir = path.resolve(resolveHome(bridgeEnv));
     this.brainDir = path.resolve(resolveHome(brainEnv));
     this.tasksDir = path.join(this.bridgeDir, "tasks");
     this.contextDir = path.join(this.bridgeDir, "context");
+    this.snapshotsDir = path.join(this.bridgeDir, "snapshots");
     this.eventsFile = path.join(this.bridgeDir, "events.jsonl");
 
     this.ensureInitialized();
@@ -60,11 +68,24 @@ export class BridgeStore {
       workspaceRoot: options.workspaceRoot,
       onAudit: (type, details) => this.appendEvent(type, details),
     });
+
+    this.snapshots = new SnapshotStore({
+      snapshotsDir: this.snapshotsDir,
+      workspace: this.workspace,
+      onAudit: (type, details) => this.appendEvent(type, details),
+      ...(options.snapshotOptions || {}),
+    });
+    this.workspace.snapshots = this.snapshots;
+  }
+
+  get profile() {
+    return this._explicitProfile ?? resolveProfile(process.env.BRIDGE_PROFILE);
   }
 
   ensureInitialized() {
     fs.mkdirSync(this.tasksDir, { recursive: true, mode: 0o700 });
     fs.mkdirSync(this.contextDir, { recursive: true, mode: 0o700 });
+    fs.mkdirSync(this.snapshotsDir, { recursive: true, mode: 0o700 });
   }
 
   appendEvent(type, details = {}) {
@@ -90,6 +111,7 @@ export class BridgeStore {
     return {
       ok: true,
       version: "2.0.0",
+      profile: this.profile,
       system: {
         platform: process.platform,
         arch: process.arch,
@@ -112,6 +134,8 @@ export class BridgeStore {
         "artifacts_read_write",
         "task_bus",
         "shared_context",
+        "snapshots",
+        "rollback",
       ],
       tasks_summary: {
         total: tasks.length,
@@ -429,25 +453,30 @@ export class BridgeStore {
 
     const cap = Math.max(1024, Math.min(Number(max_bytes) || DEFAULT_MAX_READ_BYTES, HARD_MAX_READ_BYTES));
     const raw = fs.readFileSync(realTarget, "utf8");
-    const totalBytes = Buffer.byteLength(raw, "utf8");
+    const redacted = redactSecrets(raw);
+    const safeText = redacted.text;
+    const totalBytes = Buffer.byteLength(safeText, "utf8");
+    const redactionField = redacted.redactions > 0 ? { redactions: redacted.redactions } : {};
 
     if (totalBytes <= cap) {
       return {
         artifact_path,
         bytes: totalBytes,
         truncated: false,
-        content: raw,
+        content: safeText,
+        ...redactionField,
       };
     }
 
     const half = Math.floor(cap / 2);
-    const head = raw.slice(0, half);
-    const tail = raw.slice(-half);
+    const head = safeText.slice(0, half);
+    const tail = safeText.slice(-half);
     return {
       artifact_path,
       bytes: totalBytes,
       truncated: true,
       content: `${head}\n\n... [TRUNCATED BY HEAD & TAIL GUARD: ${totalBytes} bytes total, cap ${cap} bytes] ...\n\n${tail}`,
+      ...redactionField,
     };
   }
 

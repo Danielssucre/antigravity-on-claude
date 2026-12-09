@@ -3,6 +3,7 @@ import path from "node:path";
 import os from "node:os";
 import crypto from "node:crypto";
 import { spawn } from "node:child_process";
+import { redactSecrets } from "./redact.mjs";
 
 const PRUNED_DIRS = new Set([
   ".git",
@@ -88,6 +89,7 @@ export class WorkspaceOps {
     const rootEnv = options.workspaceRoot || process.env.ANTIGRAVITY_WORKSPACE_ROOT || os.homedir();
     this.workspaceRoot = fs.realpathSync(path.resolve(resolveHome(rootEnv)));
     this.onAudit = typeof options.onAudit === "function" ? options.onAudit : () => {};
+    this.snapshots = options.snapshots || null;
   }
 
   /**
@@ -375,6 +377,7 @@ export class WorkspaceOps {
       : new RegExp(query.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), flags);
 
     const results = [];
+    let totalRedactions = 0;
 
     const scanFile = (filePath) => {
       if (results.length >= maxItems) return;
@@ -400,10 +403,12 @@ export class WorkspaceOps {
       const lines = buf.toString("utf8").split(/\r?\n/);
       for (let i = 0; i < lines.length; i++) {
         if (regex.test(lines[i])) {
+          const red = redactSecrets(lines[i]);
+          totalRedactions += red.redactions;
           results.push({
             file: filePath,
             line: i + 1,
-            content: lines[i].slice(0, 300),
+            content: red.text.slice(0, 300),
           });
           if (results.length >= maxItems) break;
         }
@@ -444,6 +449,7 @@ export class WorkspaceOps {
       query,
       count: results.length,
       matches: results,
+      ...(totalRedactions > 0 ? { redactions: totalRedactions } : {}),
     };
   }
 
@@ -477,8 +483,9 @@ export class WorkspaceOps {
       ? sliced.map((line, idx) => `${sLine + idx}: ${line}`).join("\n")
       : sliced.join("\n");
 
+    const redacted = redactSecrets(formatted);
     const cap = Math.max(1024, Math.min(Number(max_bytes) || DEFAULT_READ_BYTES, HARD_MAX_READ_BYTES));
-    const guarded = headTailTruncate(formatted, cap);
+    const guarded = headTailTruncate(redacted.text, cap);
 
     return {
       path: resolved,
@@ -488,6 +495,7 @@ export class WorkspaceOps {
       bytes: stat.size,
       truncated: guarded.truncated,
       content: guarded.text,
+      ...(redacted.redactions > 0 ? { redactions: redacted.redactions } : {}),
     };
   }
 
@@ -514,6 +522,10 @@ export class WorkspaceOps {
       }
     }
 
+    const snap = this.snapshots
+      ? this.snapshots.capture({ tool: "antigravity_write_file", paths: [target] })
+      : null;
+
     const dir = path.dirname(target);
     fs.mkdirSync(dir, { recursive: true });
 
@@ -525,11 +537,14 @@ export class WorkspaceOps {
       fs.renameSync(tmp, target);
     }
 
+    if (snap) this.snapshots.finalize(snap.id);
+
     const finalStat = fs.statSync(target);
     this.onAudit("file_written", {
       path: target,
       action: append ? "append" : exists ? "overwrite" : "create",
       bytes: finalStat.size,
+      ...(snap ? { snapshot_id: snap.id } : {}),
     });
 
     return {
@@ -538,6 +553,7 @@ export class WorkspaceOps {
       action: append ? "appended" : exists ? "overwritten" : "created",
       bytes: finalStat.size,
       lines: content.split(/\r?\n/).length,
+      snapshot_id: snap ? snap.id : null,
     };
   }
 
@@ -572,15 +588,22 @@ export class WorkspaceOps {
       ? parts.join(replacement_content)
       : original.replace(target_content, () => replacement_content);
 
+    const snap = this.snapshots
+      ? this.snapshots.capture({ tool: "antigravity_edit_file", paths: [resolved] })
+      : null;
+
     const tmp = `${resolved}.tmp.${process.pid}.${crypto.randomBytes(6).toString("hex")}`;
     fs.writeFileSync(tmp, updated, { encoding: "utf8", mode: stat.mode });
     fs.renameSync(tmp, resolved);
+
+    if (snap) this.snapshots.finalize(snap.id);
 
     this.onAudit("file_edited", {
       path: resolved,
       replacements: allow_multiple ? occurrences : 1,
       bytes_before: Buffer.byteLength(original, "utf8"),
       bytes_after: Buffer.byteLength(updated, "utf8"),
+      ...(snap ? { snapshot_id: snap.id } : {}),
     });
 
     return {
@@ -589,6 +612,7 @@ export class WorkspaceOps {
       replacements: allow_multiple ? occurrences : 1,
       total_lines: updated.split(/\r?\n/).length,
       bytes: Buffer.byteLength(updated, "utf8"),
+      snapshot_id: snap ? snap.id : null,
     };
   }
 
@@ -606,10 +630,37 @@ export class WorkspaceOps {
       if (fs.existsSync(dst)) {
         throw new Error(`Destination already exists: ${dst}`);
       }
+
+      let snap = null;
+      if (this.snapshots) {
+        const srcStat = fs.lstatSync(src);
+        let snapPaths = [src, dst];
+        if (srcStat.isDirectory()) {
+          const collected = [];
+          const walkFiles = (curDir) => {
+            for (const ent of fs.readdirSync(curDir, { withFileTypes: true })) {
+              const fullSrc = path.join(curDir, ent.name);
+              if (ent.isDirectory()) {
+                walkFiles(fullSrc);
+              } else if (ent.isFile()) {
+                const rel = path.relative(src, fullSrc);
+                collected.push(fullSrc, path.join(dst, rel));
+              }
+            }
+          };
+          walkFiles(src);
+          if (collected.length > 0) snapPaths = collected;
+        }
+        snap = this.snapshots.capture({ tool: "antigravity_mkdir_or_move", paths: snapPaths });
+      }
+
       fs.mkdirSync(path.dirname(dst), { recursive: true });
       fs.renameSync(src, dst);
-      this.onAudit("path_moved", { from: src, to: dst });
-      return { ok: true, action: "move", from: src, to: dst };
+
+      if (snap) this.snapshots.finalize(snap.id);
+
+      this.onAudit("path_moved", { from: src, to: dst, ...(snap ? { snapshot_id: snap.id } : {}) });
+      return { ok: true, action: "move", from: src, to: dst, snapshot_id: snap ? snap.id : null };
     }
 
     throw new Error("action must be 'mkdir' or 'move'");
@@ -672,12 +723,15 @@ export class WorkspaceOps {
         const duration_ms = Date.now() - startedAt;
         const rawOut = Buffer.concat(outChunks).toString("utf8");
         const rawErr = Buffer.concat(errChunks).toString("utf8");
-        const outGuard = headTailTruncate(rawOut, MAX_CMD_OUTPUT_BYTES);
-        const errGuard = headTailTruncate(rawErr, MAX_CMD_OUTPUT_BYTES);
+        const outRed = redactSecrets(rawOut);
+        const errRed = redactSecrets(rawErr);
+        const totalRedactions = outRed.redactions + errRed.redactions;
+        const outGuard = headTailTruncate(outRed.text, MAX_CMD_OUTPUT_BYTES);
+        const errGuard = headTailTruncate(errRed.text, MAX_CMD_OUTPUT_BYTES);
 
         this.onAudit("command_executed", {
           cwd: workingDir,
-          command: command.slice(0, 300),
+          command: redactSecrets(command).text.slice(0, 300),
           exit_code: code,
           timed_out: timedOut,
           duration_ms,
@@ -685,7 +739,7 @@ export class WorkspaceOps {
 
         resolve({
           ok: !timedOut && code === 0,
-          command,
+          command: redactSecrets(command).text,
           cwd: workingDir,
           exit_code: code,
           signal: signal || null,
@@ -694,6 +748,7 @@ export class WorkspaceOps {
           truncated: outGuard.truncated || errGuard.truncated,
           stdout: outGuard.text,
           stderr: errGuard.text,
+          ...(totalRedactions > 0 ? { redactions: totalRedactions } : {}),
         });
       });
 
@@ -701,7 +756,7 @@ export class WorkspaceOps {
         clearTimeout(timer);
         resolve({
           ok: false,
-          command,
+          command: redactSecrets(command).text,
           cwd: workingDir,
           exit_code: -1,
           timed_out: false,

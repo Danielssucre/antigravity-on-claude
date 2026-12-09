@@ -173,7 +173,7 @@ test("3. Nemesis Security v2.0: blocks workspace escape, .ssh, .env, symlinks, a
   }
 });
 
-test("4. MCP Server v2.0 over stdio: exposes 20 tools, 4 resources, async command execution, zero stderr noise", async () => {
+test("4. MCP Server v2.0 over stdio: exposes 22 tools, 4 resources, async command execution, zero stderr noise", async () => {
   const { base, bridgeDir, brainDir, workspaceRoot } = makeSandbox();
   try {
     const child = spawn(process.execPath, [path.join(ROOT, "mcp-server", "server.mjs")], {
@@ -221,10 +221,12 @@ test("4. MCP Server v2.0 over stdio: exposes 20 tools, 4 resources, async comman
     assert.equal(stderrData, "", "stdio mode must produce zero stderr noise");
     assert.equal(responses.length, 4);
     assert.equal(responses[0].result.serverInfo.version, "2.0.0");
-    assert.equal(responses[1].result.tools.length, 20);
+    assert.equal(responses[1].result.tools.length, 22);
     const toolNames = responses[1].result.tools.map((t) => t.name);
     assert.ok(toolNames.includes("antigravity_quota"));
     assert.ok(toolNames.includes("antigravity_dispatch"));
+    assert.ok(toolNames.includes("antigravity_snapshots"));
+    assert.ok(toolNames.includes("antigravity_rollback"));
 
     const projPayload = JSON.parse(responses[2].result.content[0].text);
     assert.equal(projPayload.count, 1);
@@ -269,7 +271,7 @@ test("5. MCP Server v2.0 over HTTP: supports BOTH Bearer header AND /mcp/<capabi
     });
     assert.equal(capRes.status, 200);
     const capBody = await capRes.json();
-    assert.equal(capBody.result.tools.length, 20);
+    assert.equal(capBody.result.tools.length, 22);
 
     // Bearer header on /mcp also succeeds!
     const bearerRes = await fetch(`${baseUrl}/mcp`, {

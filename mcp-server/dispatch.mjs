@@ -7,6 +7,7 @@ import path from "node:path";
 import { COMPLEXITIES, SENSITIVITIES, decide, parseUsage, planAttempts, routesFromEnv } from "./router.mjs";
 import { DEFAULT_HERMES_TOOLSETS, hermesConfigFromEnv, runHermes, validateHermesArgs, wrapPromptHermes } from "./hermes.mjs";
 import { runProcess } from "./proc.mjs";
+import { redactSecrets } from "./redact.mjs";
 
 // "auto" queda fuera a proposito: dispatch nunca da permisos totales al agente.
 const ALLOWED_MODES = new Set(["plan", "accept-edits"]);
@@ -451,7 +452,9 @@ export async function dispatchTask(store, args = {}, deps = {}) {
         .join("\n");
       fs.writeFileSync(outputPath, ok ? winner.res.response : failureText, { encoding: "utf8", mode: 0o600 });
 
-      const digest = ok ? makeDigest(winner.res.response, digestChars, outputPath) : `FALLO tras ${trail.length} intento(s):\n${failureText}`;
+      const rawDigest = ok ? makeDigest(winner.res.response, digestChars, outputPath) : `FALLO tras ${trail.length} intento(s):\n${failureText}`;
+      const redDigest = redactSecrets(rawDigest);
+      const digest = redDigest.text;
 
       store.completeTask({
         task_id: task.id,
@@ -486,6 +489,7 @@ export async function dispatchTask(store, args = {}, deps = {}) {
         worker: winner ? winner.worker : null,
         model: winner ? winner.model : null,
         digest,
+        ...(redDigest.redactions > 0 ? { redactions: redDigest.redactions } : {}),
         usage: shown ? shown.usage || null : null,
         trail,
         denied_actions: lastAgy ? lastAgy.denied_actions || [] : [],

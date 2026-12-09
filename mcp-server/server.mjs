@@ -4,6 +4,7 @@ import crypto from "node:crypto";
 import readline from "node:readline";
 import { BridgeStore } from "./bridge-store.mjs";
 import { dispatchTask, getQuota } from "./dispatch.mjs";
+import { assertToolCallAllowed, filterToolsForProfile, resolveProfile } from "./profiles.mjs";
 
 const SERVER_INFO = {
   name: "antigravity-bridge",
@@ -363,7 +364,38 @@ const TOOLS = [
       additionalProperties: false,
     },
   },
+  {
+    name: "antigravity_snapshots",
+    description:
+      "List recent pre-mutation file snapshots (action='list', compact view up to 20) or show a unified line-by-line diff (clipped to 8 KB) between a snapshot backup and the current file (action='diff').",
+    inputSchema: {
+      type: "object",
+      properties: {
+        action: { type: "string", enum: ["list", "diff"], default: "list" },
+        limit: { type: "integer", minimum: 1, maximum: 200, default: 20 },
+        snap_id: { type: "string", description: "Snapshot ID (required when action='diff')." },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "antigravity_rollback",
+    description:
+      "Restore files to their state before a snapshot and delete files that did not exist before. Defaults to dry_run=true (preview only). When dry_run=false, creates a pre-rollback snapshot first (reversible) and refuses if files changed since the snapshot unless force=true.",
+    inputSchema: {
+      type: "object",
+      required: ["snap_id"],
+      properties: {
+        snap_id: { type: "string", description: "Snapshot ID to roll back." },
+        dry_run: { type: "boolean", default: true, description: "Preview rollback without modifying files (default true)." },
+        force: { type: "boolean", default: false, description: "Override conflict refusal if current files changed after the snapshot." },
+      },
+      additionalProperties: false,
+    },
+  },
 ];
+
+const KNOWN_TOOL_NAMES = new Set(TOOLS.map((t) => t.name));
 
 const RESOURCES = [
   {
@@ -400,7 +432,10 @@ function safeTokenMatch(expected, actual) {
   return crypto.timingSafeEqual(a, b);
 }
 
-export function createRequestHandler(store) {
+export function createRequestHandler(store, options = {}) {
+  const getProfile = () =>
+    options.profile !== undefined ? resolveProfile(options.profile) : store.profile;
+
   return async function handleRpcMessage(msg) {
     if (!msg || typeof msg !== "object" || msg.jsonrpc !== "2.0" || typeof msg.method !== "string") {
       return {
@@ -437,17 +472,29 @@ export function createRequestHandler(store) {
       }
 
       if (method === "tools/list") {
-        return { jsonrpc: "2.0", id, result: { tools: TOOLS } };
+        return { jsonrpc: "2.0", id, result: { tools: filterToolsForProfile(TOOLS, getProfile()) } };
       }
 
       if (method === "tools/call") {
         const toolName = params?.name;
         const args = params?.arguments || {};
+
+        if (!KNOWN_TOOL_NAMES.has(toolName)) {
+          return {
+            jsonrpc: "2.0",
+            id,
+            error: { code: -32601, message: `Unknown tool: ${toolName}` },
+          };
+        }
+
+        const profile = getProfile();
+        assertToolCallAllowed(toolName, args, profile);
+
         let payload;
 
         switch (toolName) {
           case "antigravity_status":
-            payload = store.getStatus();
+            payload = { ...store.getStatus(), profile };
             break;
           case "antigravity_list_projects":
             payload = store.workspace.listProjects(args);
@@ -505,6 +552,24 @@ export function createRequestHandler(store) {
             break;
           case "antigravity_dispatch":
             payload = await dispatchTask(store, args);
+            break;
+          case "antigravity_snapshots": {
+            const action = args.action || "list";
+            if (action === "list") {
+              payload = store.snapshots.list({ limit: args.limit });
+            } else if (action === "diff") {
+              payload = store.snapshots.diff({ snap_id: args.snap_id });
+            } else {
+              throw new Error(`Invalid action for antigravity_snapshots: ${action}. Expected 'list' or 'diff'`);
+            }
+            break;
+          }
+          case "antigravity_rollback":
+            payload = store.snapshots.rollback({
+              snap_id: args.snap_id,
+              dry_run: args.dry_run !== undefined ? Boolean(args.dry_run) : true,
+              force: Boolean(args.force),
+            });
             break;
           default:
             return {

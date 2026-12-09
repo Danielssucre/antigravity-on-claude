@@ -2,7 +2,7 @@
 
 **Runtime completo de Antigravity IDE dentro de Claude** (compatible con **Claude.ai Plugins**, **Claude Code** y **Claude Desktop**) + **Servidor MCP v2.0 de doble transporte (`stdio` y `--http`)** con **0 dependencias externas** (`Node.js >= 18`), costo **$0.00 USD**.
 
-## 20 Herramientas MCP (`antigravity_*`)
+## 22 Herramientas MCP (`antigravity_*`)
 
 ### 1. Descubrimiento de Proyectos y Búsqueda de Código
 - `antigravity_list_projects` — Descubre repositorios Git y proyectos en tu Mac (`branch`, `remote`, ruta y fecha), con filtro `query` (p. ej. `"soberano"`).
@@ -37,6 +37,13 @@
 **Configuración opcional:** `AGY_BIN` (ruta del binario `agy`), `AG_ROUTES_JSON` (sobrescribe modelos por nivel, p. ej. `{"hard":["gemini-4-neon-xhigh"]}`). Revisa `agy models` para calibrar qué familia es más potente en tu cuenta.
 
 **Costo a tener en cuenta:** cada llamada a `agy` consume ~25K tokens de overhead fijo (prompt del agente), así que conviene agrupar tareas pequeñas en una sola.
+
+### 7. Instantáneas, Redacción de Secretos y Perfiles de Permisos
+- `antigravity_snapshots` — Lista instantáneas previas a mutaciones (`action: "list"`, compacto hasta 20) o muestra un diff unificado recortado a 8 KB (`action: "diff"`).
+- `antigravity_rollback` — Restaura contenidos previos y borra archivos nuevos (`dry_run: true` por defecto). Antes de aplicar crea su propia instantánea (reversible) y rehúsa si el archivo cambió después salvo `force: true`.
+- **Instantáneas automáticas:** `write_file`, `edit_file` y `mkdir_or_move(move)` guardan copia previa en `<BRIDGE_DIR>/snapshots/<snap_id>/` (retención: máx. 200 instantáneas o 200 MB; archivos > 5 MB se marcan `skipped`) y devuelven `snapshot_id`.
+- **Redacción de secretos (`redact.mjs`):** redacta automáticamente claves PEM, AWS (`AKIA`/`ASIA` + secret), GitHub, OpenAI/Anthropic (`sk-`), Google (`AIza`), Slack (`xox*`), JWT, `Authorization: Bearer`, asignaciones de secretos (≥8 chars) y valores literales de `BRIDGE_AUTH_TOKEN` o variables `*TOKEN|SECRET|KEY|PASSWORD*` (≥12 chars) en `run_command`, `read_file`, `read_artifact`, `grep_search` y el digest de `dispatch` (añade `redactions` cuando > 0).
+- **Perfiles (`BRIDGE_PROFILE`):** `readonly` (12 herramientas de lectura), `standard` (21 herramientas; bloquea `run_command` y `dispatch` en `accept-edits`) y `power` (22 herramientas, por defecto). `antigravity_status` reporta el `profile` activo.
 
 ## Quién hace qué: el usuario pide, Claude decide
 
