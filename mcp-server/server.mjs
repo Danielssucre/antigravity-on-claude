@@ -88,7 +88,7 @@ const TOOLS = [
   {
     name: "antigravity_read_file",
     description:
-      "Read any source code or text file on the user's computer (supports line ranges start_line..end_line and 1-indexed line numbers, protected by Head & Tail Guard).",
+      "Read any source code or text file on the user's computer (supports line ranges start_line..end_line and 1-indexed line numbers, protected by Head & Tail Guard, 16 KB by default). To save tokens, locate code with antigravity_grep_search first and read only the line range you need.",
     inputSchema: {
       type: "object",
       required: ["path"],
@@ -97,7 +97,7 @@ const TOOLS = [
         start_line: { type: "integer", minimum: 1, description: "Optional 1-indexed start line." },
         end_line: { type: "integer", minimum: 1, description: "Optional 1-indexed end line (inclusive)." },
         line_numbers: { type: "boolean", default: true, description: "Prefix each line with 'N: '." },
-        max_bytes: { type: "integer", minimum: 1024, maximum: 262144, default: 65536 },
+        max_bytes: { type: "integer", minimum: 1024, maximum: 262144, default: 16384, description: "Default 16 KB to save tokens; prefer start_line/end_line or grep_search over raising it." },
       },
       additionalProperties: false,
     },
@@ -233,14 +233,16 @@ const TOOLS = [
   },
   {
     name: "antigravity_list_tasks",
-    description: "List tasks in the Antigravity <-> Claude bridge queue.",
+    description: "List tasks in the Antigravity <-> Claude bridge queue. By default returns a COMPACT one-line view per task (id, title, status, worker, model, tokens, short preview) to save tokens. Pass task_id to get one task, and detail: \"full\" only when you need the whole prompt/result.",
     inputSchema: {
       type: "object",
       properties: {
         status: { type: "string", enum: ["pending", "in_progress", "completed", "failed"] },
         recipient: { type: "string", enum: ["antigravity", "claude"] },
         sender: { type: "string", enum: ["claude", "antigravity"] },
-        limit: { type: "integer", minimum: 1, maximum: 200, default: 50 },
+        limit: { type: "integer", minimum: 1, maximum: 200, default: 10 },
+        task_id: { type: "string", description: "Return only this task." },
+        detail: { type: "string", enum: ["compact", "full"], default: "compact", description: "compact (default) = short preview; full = complete prompt and result." },
       },
       additionalProperties: false,
     },
@@ -487,7 +489,7 @@ export function createRequestHandler(store) {
             payload = store.sendTask(args);
             break;
           case "antigravity_list_tasks":
-            payload = store.listTasks(args);
+            payload = listTasksView(store, args);
             break;
           case "antigravity_complete_task":
             payload = store.completeTask(args);
@@ -745,4 +747,42 @@ if (import.meta.url === `file://${process.argv[1]}`) {
   } else {
     startStdioServer(store);
   }
+}
+
+
+// --- Vistas compactas (ahorro de tokens) ---
+const PREVIEW_CHARS = 240;
+function clip(text, n = PREVIEW_CHARS) {
+  if (text == null) return null;
+  const t = String(text).replace(/\s+/g, " ").trim();
+  return t.length > n ? t.slice(0, n) + "…" : t;
+}
+export function compactTask(task) {
+  const m = task.metadata || {};
+  const r = task.result || {};
+  let v = {};
+  try { v = typeof r.verification === "string" ? JSON.parse(r.verification) : (r.verification || {}); } catch { v = {}; }
+  return {
+    id: task.id,
+    title: task.title,
+    status: task.status,
+    worker: m.worker ?? null,
+    model: m.model ?? null,
+    complexity: m.complexity ?? null,
+    tokens: v?.usage?.total_tokens ?? null,
+    seconds: v?.duration_seconds ?? null,
+    updated_at: task.updated_at,
+    preview: clip(r.summary ?? task.prompt),
+    output_path: v?.output_path ?? null,
+  };
+}
+export function listTasksView(store, args = {}) {
+  const { task_id, detail = "compact", ...filters } = args || {};
+  if (detail !== "compact" && detail !== "full") throw new Error("Invalid detail: " + detail);
+  if (task_id) {
+    const task = store.getTask(task_id);
+    return detail === "full" ? task : compactTask(task);
+  }
+  const tasks = store.listTasks({ limit: 10, ...filters });
+  return detail === "full" ? tasks : tasks.map(compactTask);
 }

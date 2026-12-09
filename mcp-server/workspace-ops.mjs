@@ -45,7 +45,7 @@ const BLOCKED_FILENAME_RE =
 const DANGEROUS_CMD_RE =
   /(\brm\s+-[a-zA-Z]*r[a-zA-Z]*f[a-zA-Z]*\s+(\/|~|\$HOME|\.\.)|\bmkfs\b|\bdd\s+if=|\bshutdown\b|\breboot\b|\bhalt\b|\bsecurity\s+find-(generic|internet)-password\b|\/\.ssh\b|\/Keychains\b)/i;
 
-const DEFAULT_READ_BYTES = 64 * 1024;
+const DEFAULT_READ_BYTES = 16 * 1024;
 const HARD_MAX_READ_BYTES = 256 * 1024;
 const MAX_WRITE_BYTES = 2 * 1024 * 1024; // 2 MB
 const MAX_GREP_FILE_BYTES = 1024 * 1024; // 1 MB
